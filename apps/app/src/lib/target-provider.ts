@@ -1,0 +1,78 @@
+import * as React from "react";
+import type { JidaiServerClient } from "@/app/lib/jidai-server";
+
+import type { OpenTarget } from "@/react-app/domains/session/artifacts/open-target";
+
+export type OpenTargetOptions = {
+  external?: boolean;
+  reveal?: boolean;
+  appPath?: string;
+  appName?: string;
+  nativePath?: string;
+  intent?: "preview";
+  sessionTargets?: OpenTarget[];
+};
+
+type OpenTargetHandler = (target: OpenTarget, options?: OpenTargetOptions) => void;
+
+type OpenTargetContextValue = {
+  client?: JidaiServerClient;
+  workspaceId?: string;
+  workspaceRoot?: string;
+  sessionId?: string;
+  isLocalWorkspace?: boolean;
+  openTargets: OpenTarget[];
+  sessionFileEvidence?: OpenTarget[];
+  onOpenTarget: OpenTargetHandler | undefined;
+};
+
+type OpenTargetProviderProps = {
+  children: React.ReactNode;
+  client?: JidaiServerClient;
+  workspaceId?: string;
+  workspaceRoot?: string;
+  sessionId?: string;
+  isLocalWorkspace?: boolean;
+  openTargets?: OpenTarget[] | undefined;
+  sessionFileEvidence?: OpenTarget[];
+  onOpenTarget?: OpenTargetHandler | undefined;
+};
+
+const EMPTY_OPEN_TARGETS: OpenTarget[] = [];
+
+const OpenTargetContext = React.createContext<OpenTargetContextValue>({
+  openTargets: EMPTY_OPEN_TARGETS,
+  onOpenTarget: undefined,
+});
+
+export function OpenTargetProvider({
+  children,
+  client,
+  workspaceId,
+  workspaceRoot,
+  sessionId,
+  isLocalWorkspace = false,
+  openTargets = EMPTY_OPEN_TARGETS,
+  sessionFileEvidence,
+  onOpenTarget,
+}: OpenTargetProviderProps) {
+  const value = React.useMemo(
+    () => ({
+      client,
+      workspaceId,
+      workspaceRoot,
+      sessionId,
+      isLocalWorkspace,
+      openTargets,
+      sessionFileEvidence,
+      onOpenTarget,
+    }),
+    [client, workspaceId, workspaceRoot, sessionId, isLocalWorkspace, openTargets, sessionFileEvidence, onOpenTarget],
+  );
+
+  return React.createElement(OpenTargetContext.Provider, { value }, children);
+}
+
+export function useOpenTargets() {
+  return React.useContext(OpenTargetContext);
+}

@@ -1,0 +1,26 @@
+diff --git a/dist/error-interceptor.js b/dist/error-interceptor.js
+index 845bc11893c44bb8da24896842311ff1fbfdac5d..85aa61ff6c437647ff2fd511544042c56c5179cb 100644
+--- a/dist/error-interceptor.js
++++ b/dist/error-interceptor.js
+@@ -30,7 +30,7 @@ export function wrapClientError(error, response, request, opts) {
+     }
+     // Empty body / network failure / undefined / null / empty object.
+     const reason = response ? "(empty response body)" : "network error (no response)";
+-    return new Error(`opencode server ${describe(request, response)}: ${reason}`, {
++    return new Error(`engine ${describe(request, response)}: ${reason}`, {
+         cause: { body: error, status: response?.status },
+     });
+ }
+diff --git a/dist/v2/client.js b/dist/v2/client.js
+index a3c2645209cee87ea7dcdab76caf8d02e558e8b4..cae8545ab64cb4e835068d5c4cd3967d1fa21b0f 100644
+--- a/dist/v2/client.js
++++ b/dist/v2/client.js
+@@ -72,7 +72,7 @@ export function createOpencodeClient(config) {
+     client.interceptors.response.use((response) => {
+         const contentType = response.headers.get("content-type");
+         if (contentType === "text/html")
+-            throw new Error("Request is not supported by this version of OpenCode Server (Server responded with text/html)");
++            throw new Error("Request is not supported by this version of the engine (Server responded with text/html)");
+         return response;
+     });
+     client.interceptors.error.use(wrapClientError);

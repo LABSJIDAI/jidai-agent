@@ -1,0 +1,22 @@
+{
+  "name": "jidai-agent",
+  "private": true,
+  "version": "0.1.0",
+  "engines": {
+    "node": ">=24.24.0 <25"
+  },
+  "scripts": {
+    "dev": "JIDAI_DEV_MODE=1 pnpm --filter @jidai/desktop dev",
+    "dev:ui": "JIDAI_DEV_MODE=1 pnpm --filter @jidai/app dev",
+    "build": "pnpm --dir apps/desktop exec node scripts/electron-build.mjs",
+    "typecheck": "pnpm --filter @jidai/app typecheck && pnpm --dir apps/server exec tsc -p tsconfig.json --noEmit",
+    "test": "bash app/test.sh && python3 -I brand/identity.py",
+    "brand": "node brand/make.mjs",
+    "app": "bash app/pack.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "packageManager": "pnpm@11.4.0"
+}

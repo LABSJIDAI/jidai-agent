@@ -1,0 +1,3388 @@
+import { DEFAULT_MODEL } from "@/app/constants";
+/** @jsxImportSource react */
+import { openComposerModelPickerEvent, openProviderSettings } from "@/react-app/domains/models/open-model-picker";
+import { moveNewSessionDraft } from "@/react-app/domains/session/chat/move-new-session-draft";
+import { newSessionDraftSlot, newSessionDraftOwnerKey, openNewSessionDraft, openSideChatDraft } from "@/react-app/domains/session/chat/new-session-destination";
+import { focusPaneComposerSoon } from "@/react-app/domains/session/chat/workbench-pane-focus";
+import { hasSideChatDraftContent } from "@/react-app/domains/session/chat/close-side-chat-pane";
+import { acknowledgePendingSession, beginPendingConversation, bindPendingConversationWorkspace, createPendingConversation, ensurePendingConversationGroup, pendingConversationAutoSendPayload, pendingConversationForRoute, publishPendingSideChat, usePendingConversationStore, withPendingSessionPublication, type PendingConversation } from "@/react-app/domains/session/chat/pending-conversation-store";
+import { PendingConversationView } from "@/react-app/domains/session/chat/pending-conversation";
+import { assignNewSessionGroup } from "@/react-app/domains/session/sidebar/session-management-store";
+import {
+  startTransition,
+  useCallback,
+  useEffect,
+  useMemo,
+  useOptimistic,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
+import { useLocation, useNavigate, useParams } from "react-router";
+import { toast } from "@/components/ui/sonner";
+import type { ProviderListResponse } from "@opencode-ai/sdk/v2/client";
+
+import { captureAnalyticsEvent, featureAnalytics, captureOnboardingEvent } from "@/app/lib/analytics";
+import { buildDiagnosticsBundleJson } from "@/app/lib/diagnostics-bundle";
+import { downloadTextAsFile } from "@/app/lib/download";
+import { proxyFailure, sandboxTransitionNote } from "@/react-app/kernel/sandbox-transition";
+import { createClient, isPromptAdmissionUnknown, unwrap } from "@/app/lib/engine-client";
+import { sendWithModelUnavailableRetry } from "@/react-app/domains/session/sync/model-unavailable-retry";
+import { createClientV2, isEngineV2BaseUrl, v2AcknowledgementText } from "@/app/lib/engine-v2-adapter";
+import { abortSessionSafe, forkSession, listCommands, revertSession, shellInSession, unrevertSession } from "@/app/lib/engine-session";
+import { composeNativeSessionHistory } from "@/app/lib/engine-session-native";
+import { prefetchOpeningSessionHistory, sessionHistoryIdentity, sessionHistoryRuntimeOwner, useSessionHistoryRuntimeOwners } from "@/react-app/domains/session/surface/session-history";
+import { sendSessionCommand, sessionWorkHeld } from "@/app/lib/engine-interruption";
+import { useSessionManagementStore as sessionManagementStore } from "@/react-app/domains/session/sidebar/session-management-store";
+import { getSessionDescendantIds } from "@/react-app/domains/session/sidebar/utils";
+import { buildJidaiWorkspaceBaseUrl } from "@/app/lib/jidai-server";
+import {
+  hasServerClient,
+  resolveEngineRootEndpoint,
+  resolveWorkspaceEndpoint,
+  type ResolvedWorkspaceEndpoint,
+} from "@/app/lib/workspace-endpoint";
+import { buildJidaiEnvRuntimeKey } from "@/app/lib/jidai-env-runtime";
+import {
+  getDesktopHomeDir,
+  joinDesktopPath,
+  jidaiServerInfo,
+  revealDesktopItemInDir,
+  pickDirectory,
+  resolveWorkspaceListSelectedId,
+  workspaceBootstrap,
+  workspaceForget,
+  workspaceSetRuntimeActive,
+  workspaceSetSelected,
+  type JidaiServerInfo,
+  type WorkspaceInfo,
+  type WorkspaceList,
+} from "@/app/lib/desktop";
+import type {
+  ComposerAttachment,
+  ComposerDraft,
+  ModelOption,
+  ModelRef,
+  SlashCommandOption,
+  WorkspacePreset,
+  WorkspaceConnectionState,
+  Client,
+  ProviderListItem,
+  PendingPermission,
+  WorkspaceDisplay,
+  WorkspaceSessionGroup,
+} from "@/app/types";
+import {
+  isDesktopRuntime,
+  isElectronRuntime,
+  normalizeSessionStatus,
+  resolveModelDisplayName,
+  safeStringify,
+} from "@/app/utils";
+import { currentLocale, t } from "@/i18n";
+import {
+  type RouteWorkspace,
+  type RouteSession,
+  describeRouteError,
+  describeTaskCreateFailure,
+  describeTaskCreateRetry,
+  describeWorkspaceCreateError,
+  createRouteSession,
+  createRouteSessionOnEngine,
+  deleteRouteSession,
+  folderNameFromPath,
+  getSessionStatus,
+  isActiveSessionStatus,
+  isTransientStartupError,
+  mapDesktopWorkspace,
+  mergeRouteWorkspaces,
+  orderRouteWorkspaces,
+  TASK_CREATE_RETRY_DELAYS_MS,
+  toSessionGroups,
+  withTransientEngineRetry,
+  workspaceLabel,
+} from "@/react-app/shell/route-workspaces";
+import { taskCreateBlocker } from "@/react-app/shell/task-create-readiness";
+import { reloadEngineWithDesktopFallback } from "@/react-app/shell/engine-reload-escalation";
+import { useLocal } from "@/react-app/kernel/local-provider";
+import { usePlatform } from "@/react-app/kernel/platform";
+import {
+  SessionPage,
+  type OpenSessionTab,
+  type SessionPagePaneRuntime,
+} from "@/react-app/domains/session/chat/session-page";
+import { ActivityPage } from "@/react-app/domains/activity/activity-page";
+import {
+  MOVE_NEW_TASK_DRAFT_EVENT,
+  type NewTaskComposerContext,
+  type NewTaskComposerHandoff,
+} from "@/react-app/domains/session/chat/new-task-composer";
+import { newChatDefaultModel } from "@/react-app/domains/models/org-default-model";
+import { ReactSessionRuntime } from "@/react-app/domains/session/sync/runtime-sync";
+import { carryDraftBrowser } from "@/react-app/domains/session/panel/use-browser-presentation";
+import { createSessionChildIdsSelector, useSessionActivityStore, type SessionWaitingKind } from "@/react-app/domains/session/status/session-activity-store";
+import { canLinkSessionTo } from "@/react-app/domains/session/sidebar/session-tree";
+import { SessionReportBridge } from "@/react-app/domains/session/links/session-report-bridge";
+import type { SessionLink } from "@jidai/types/session-link";
+import { createWorkspaceSessionAttentionSelector, sessionAttentionLabel, sessionAttentionSidebarStatus } from "@/react-app/domains/session/status/session-attention";
+import { buildJidaiSessionSystemContext } from "@/react-app/domains/session/sync/env-context";
+import {
+  applySessionRevert,
+  applySessionUnrevert,
+  permissionKey,
+  seedCreatedSessionSnapshot,
+} from "@/react-app/domains/session/sync/session-sync";
+import { draftToParts } from "@/react-app/domains/session/sync/draft-parts";
+import { useSessionInteractions } from "@/react-app/domains/session/sync/use-session-interactions";
+import { useModelBehavior } from "@/react-app/domains/session/surface/use-model-behavior";
+import { getModelBehaviorSummary, nextModelBehaviorValue, previousModelBehaviorValue, sanitizeModelBehaviorValue } from "@/app/lib/model-behavior";
+import { computeModelAvailability, createUnavailableConfirmationGate, type ModelAvailability } from "@/react-app/domains/session/surface/model-availability";
+import { readModelDisplayMemory, rememberModelDisplayNames } from "@/react-app/domains/session/surface/model-display-memory";
+import { useSessionFindStore } from "@/react-app/domains/session/surface/find-store";
+import { useModelPicker } from "@/react-app/domains/session/modals/use-model-picker";
+import { DisabledProvidersContext } from "@/react-app/domains/models/disabled-providers";
+import { captureFavoriteModelTarget } from "./favorite-model-shortcut";
+import { getSessionModelSelection, useSessionModelStore } from "@/react-app/domains/session/surface/session-model-store";
+import { getSessionAgentSelection, useSessionAgentSelection, useSessionAgentStore } from "@/react-app/domains/session/surface/session-mode-memory";
+import { isSameWorkbenchSession, useWorkbenchStore } from "@/react-app/domains/session/chat/workbench-store";
+import { setPendingChatSeed } from "@/react-app/domains/session/chat/pending-chat-seed";
+import { appendQuoteToDraft } from "@/react-app/domains/session/links/selection-quote";
+import { withSideChatActivity } from "@/react-app/domains/session/sidebar/side-chat-status";
+import { useComputerStore } from "@/react-app/domains/session/computer/computer-store";
+import { resolveWorkbenchPaneEndpoint } from "@/react-app/domains/session/chat/pane-runtime";
+import {
+  useModelCollectionsStore,
+  useModelPickerCatalogStore,
+} from "@/react-app/domains/session/models/model-collections-store";
+import { openModelPickerEvent, openProviderAuthEvent } from "@/react-app/shell/new-providers-listener";
+import {
+  markComposerAutoSend,
+} from "@/react-app/domains/session/surface/composer-auto-send";
+import { sendWithRevertRollback } from "@/react-app/domains/session/surface/safe-edit-resend";
+import { trackTaskTurn, withTaskTurnInterruption, type TrackedTaskTurn } from "@/react-app/domains/session/sync/task-turn-analytics";
+import type { TaskTurnOrigin } from "@jidai/product-analytics";
+import { assertQueuedSendCurrent, getQueuedSendGeneration } from "@/react-app/domains/session/surface/queued-drain-machine";
+import { CreateWorkspaceModal } from "@/react-app/domains/workspace/create-workspace-modal";
+import type { CreateWorkspaceOptions } from "@/react-app/domains/workspace/types";
+import { useSessionProviderAuth } from "@/react-app/domains/connections/provider-auth/use-session-provider-auth";
+import {
+  readManagedDisabledProviders,
+  updateManagedDisabledProviders,
+} from "@/react-app/domains/connections/managed-engine-config";
+import { useMcpConnectedCount } from "@/react-app/domains/connections/use-mcp-connected-count";
+import { useSessionMcpReauth } from "@/react-app/domains/connections/use-session-mcp-reauth";
+import type { SubmissionResult } from "@/react-app/domains/session/surface/session-surface";
+import { RenameWorkspaceModal } from "@/react-app/domains/workspace/rename-workspace-modal";
+import { ModelPickerModal, MODEL_PICKER_UNAVAILABLE_SUBTITLE } from "@/react-app/domains/session/modals/model-picker-modal";
+import { CommandPalette, type PaletteItem, type SessionGroupOption } from "./command-palette";
+import { buildCommandPaletteSessions } from "./command-palette-sessions";
+import { commandPaletteModelOptions, commandPaletteModelTarget, createCommandPaletteModelControls } from "./command-palette-models";
+import { requestSessionDialog } from "./session-actions-bus";
+import { buildSessionMenuActions } from "@/react-app/domains/session/sidebar/session-menu-actions";
+import { sessionMenuActionsToPalette } from "./command-palette-session-actions";
+import type { ThinkingModeShortcutDirection } from "./thinking-mode-shortcut";
+import { SessionSearchDialog } from "./session-search-dialog";
+import { useStartupComposer } from "./boot-state";
+import {
+  forgetWorkspaceMemory,
+  readLastSessionFor,
+  readWorkspaceOrderIds,
+  writeActiveWorkspaceId,
+  writeWorkspaceProjectDimension,
+  writeLastSessionFor,
+  writeWorkspaceOrderIds,
+} from "./session-memory";
+import {
+  publishInspectorSlice,
+  recordInspectorEvent,
+} from "../../app/lib/app-inspector";
+import {
+  LOCAL_SESSION_DRAFT_SCOPE,
+  saveSessionDraft,
+  sessionDraftScopeKey,
+} from "@/react-app/domains/session/sync/draft-store";
+import {
+  claimComposerSessionDraftScope,
+  useComposerStateStore,
+} from "@/react-app/domains/session/surface/composer-state-store";
+import { useControlAction, type JidaiControlAction } from "./control/control-provider";
+import { useReactRenderWatchdog } from "./react-render-watchdog";
+
+import { filterProviderList } from "@/app/utils/providers";
+import { ensureDesktopLocalJidaiConnection } from "./desktop-local-jidai";
+import { resolveJidaiConnection } from "./jidai-connection";
+import { useReloadCoordinator } from "./reload-coordinator";
+import { useShellConfig } from "./shell-config";
+import { useShellShortcuts } from "./use-shell-shortcuts";
+import { shortcutModelRef, type Shortcut } from "@/react-app/domains/shortcuts/model-shortcuts-store";
+import { decideModelShortcut } from "@/react-app/domains/shortcuts/resolve-model-shortcut";
+import { decideFastToggle } from "@/react-app/domains/shortcuts/fast-toggle";
+import { useModelShortcutKeys } from "@/react-app/domains/shortcuts/use-model-shortcut-keys";
+import { dispatchAppAction, type ShortcutTarget } from "@/react-app/kernel/app-actions";
+import { useAppActionPaletteItems } from "./command-palette-app-actions";
+import { useEngineReload } from "./use-engine-reload";
+import { useSessionGroupSync } from "./use-session-group-sync";
+import { useUiStateStore } from "./ui-state-store";
+import { useWorkspaceRouteState } from "./use-workspace-route-state";
+import { getReactQueryClient } from "@/react-app/infra/query-client";
+import { refreshJidai, refreshRequestedEvent } from "./refresh-jidai";
+import { useSessionControlActions } from "@/react-app/domains/session/control/session-control-actions";
+import { useSessionArchive } from "@/react-app/domains/session/sidebar/use-session-archive";
+import { openComposerConfigure, isLibraryAgent, isOfferedCommand, type ComposerSettingsSection } from "@/react-app/domains/settings/library";
+import {
+  globalExtensionsRoute,
+  legacySessionRoute,
+  mergeWorkspaceRouteSession,
+  automationsRoute,
+  dashboardRoute,
+  workspaceExtensionsRoute,
+  workspaceSessionRoute,
+  workspaceSettingsRoute,
+} from "./workspace-routes";
+import { WorkspaceProvider } from "./workspace-provider";
+import type { OpenTarget } from "@/react-app/domains/session/artifacts/open-target";
+import { SettingsSurface } from "./settings-route";
+import { readWorkspaceDefaultModel, setWorkspaceDefaultModel, useWorkspaceDefaultModel, workspaceModelScope } from "@/react-app/kernel/model-config";
+import { useWorkspaceDefaultModelSync } from "@/react-app/kernel/workspace-default-model-sync";
+import { useWorkspaceModelProfile } from "@/react-app/kernel/use-workspace-model-default";
+import {
+  ensureProviderListQuery,
+  getConnectedProviderItems,
+  refreshProviderListQueries,
+  useProviderListQuery,
+} from "@/react-app/infra/provider-list-query";
+
+function serializeSDKError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  if (typeof error === "object" && error !== null) {
+    try {
+      return JSON.stringify(error);
+    } catch {
+      const msg = (error as Record<string, unknown>).message;
+      return typeof msg === "string" ? msg : String(error);
+    }
+  }
+  return String(error);
+}
+
+function describeTaskCreateError(error: unknown) {
+  const message = describeRouteError(error);
+  const { code } = proxyFailure(error);
+  if (code === "engine_not_set_up") {
+    return "Choose a model for this folder, then try again.";
+  }
+  const lower = message.toLowerCase();
+  if (
+    lower.includes("failed to fetch") ||
+    lower.includes("connection") ||
+    lower.includes("fetch failed") ||
+    lower.includes("econnrefused") ||
+    lower.includes("connection lost") ||
+    lower.includes("internal_error") ||
+    lower.includes("unexpected server error")
+  ) {
+    return "Jidai is unavailable for this folder. Retry once it restarts, or restart Jidai if the problem continues.";
+  }
+  return message;
+}
+
+function taskCreateUnavailableToastId(workspaceId: string) {
+  return `engine-unavailable:${workspaceId}`;
+}
+
+function focusPromptSoon() {
+  if (typeof window === "undefined") return;
+  const focus = () => window.dispatchEvent(new Event("jidai:focusPrompt"));
+  [0, 80, 240, 600].forEach((delay) => window.setTimeout(focus, delay));
+}
+
+const EVAL_UNAVAILABLE_PROVIDER_ID = "eval-unavailable-provider";
+
+function nextEvalUnavailableModel(current: ModelRef | null | undefined) {
+  return {
+    providerID: EVAL_UNAVAILABLE_PROVIDER_ID,
+    modelID: current?.providerID === EVAL_UNAVAILABLE_PROVIDER_ID && current.modelID === "eval-unavailable-model-a"
+      ? "eval-unavailable-model-b"
+      : "eval-unavailable-model-a",
+  } satisfies ModelRef;
+}
+
+function singlePickedDirectory(selection: string | string[] | null) {
+  return typeof selection === "string"
+    ? selection
+    : Array.isArray(selection)
+      ? selection[0] ?? null
+      : null;
+}
+
+const NO_ROUTE_SESSIONS: RouteSession[] = [];
+
+function focusedWorkbenchPaneOwner() {
+  const workbench = useWorkbenchStore.getState();
+  const focused = workbench.focusedPane === "secondary" ? workbench.secondary : workbench.primary;
+  return focused
+    ? JSON.stringify([workbench.focusedPane, focused.workspaceId, focused.sessionId])
+    : null;
+}
+
+function attachmentEndpoint(endpoint: ResolvedWorkspaceEndpoint | null) {
+  return hasServerClient(endpoint) ? { client: endpoint.client, workspaceId: endpoint.workspaceId } : null;
+}
+
+export function SessionRoute() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const activityRouteRequested = location.pathname === "/activity";
+  const platform = usePlatform();
+  const toggleSidebar = useUiStateStore((state) => state.toggleSidebar);
+  const artifactsLabel = "Artifacts";
+  const { config: shellConfig } = useShellConfig();
+  const activityRouteActive = shellConfig.notifications && activityRouteRequested;
+  const local = useLocal();
+  const sessionDraftScope = LOCAL_SESSION_DRAFT_SCOPE;
+  const { sessionId: routeSessionId } = useParams<{ sessionId: string }>();
+  const pendingConversations = usePendingConversationStore((state) => state.conversations);
+  const [requestedPendingId, showPending] = useOptimistic(new URLSearchParams(location.search).get("pendingConversation"));
+  const openPending = useCallback((id: string, path: string) => {
+    startTransition(() => {
+      showPending(id);
+      navigate(path);
+    });
+  }, [navigate, showPending]);
+  useEffect(() => {
+    if (activityRouteRequested && !shellConfig.notifications) navigate("/", { replace: true });
+  }, [activityRouteRequested, navigate, shellConfig.notifications]);
+  const reloadCoordinator = useReloadCoordinator();
+  const [jidaiServerHostInfoState, setJidaiServerHostInfoState] = useState<JidaiServerInfo | null>(null);
+
+  const [developerMode, setDeveloperMode] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem("jidai.developerMode") === "1";
+  });
+  const {
+    navigateToWorkspaceSession,
+    routeWorkspaceId,
+    selectedSessionId,
+    startupSessionPending,
+    loading,
+    effectiveLoading,
+    connectionPending,
+    client,
+    baseUrl,
+    token,
+    workspaces,
+    setWorkspaces,
+    workspacesRef,
+    workspaceOrderIds,
+    setWorkspaceOrderIds,
+    workspaceOrderIdsRef,
+    sessionsByWorkspaceId,
+    sessionReferenceInventories,
+    isSessionReferenceCurrent,
+    setSessionsByWorkspaceId,
+    sessionsByWorkspaceIdRef,
+    errorsByWorkspaceId,
+    setErrorsByWorkspaceId,
+    workspaceConnectionOverrides,
+    routeError,
+    setRouteError,
+    legacySelectedWorkspaceId,
+    setLegacySelectedWorkspaceId,
+    retryingWorkspaceIds,
+    setRetryingWorkspaceIds,
+    startupRetryTimerRef,
+    selectedWorkspaceId,
+    selectedWorkspace,
+    selectedWorkspaceRoot,
+    selectedWorkspaceEndpoint,
+    selectedWorkspaceServerToken,
+    engineUrl,
+    engineApi,
+    selectedWorkspaceIsLoading,
+    selectedWorkspaceError,
+    routeNotFoundMessage,
+    endpointForWorkspace,
+    endpointForSessionWorkspace,
+    refreshRouteState,
+    reloadWorkspaceSessions,
+    previewSessionArchive,
+    confirmSessionArchive,
+    rememberPendingCreatedSession,
+    createWorkspaceSessionMetadataCallbacks,
+    handleRuntimeSessionCreated,
+    handleRuntimeSessionUpdated,
+    handleRuntimeSessionDeleted,
+  } = useWorkspaceRouteState({
+    preservePendingConversationRoute: Boolean(requestedPendingId && pendingConversations[requestedPendingId]?.scope === sessionDraftScope),
+    developerMode,
+    workspaceRoute: activityRouteActive ? "activity" : "session",
+    onServerSettingsChanged: () => undefined,
+    onHostInfo: setJidaiServerHostInfoState,
+  });
+  const modelProfileId = useWorkspaceModelProfile();
+  const workspaceDefaultScope = workspaceModelScope({ profileId: modelProfileId,
+    workspaceId: selectedWorkspaceEndpoint?.workspaceId ?? selectedWorkspaceId, engineUrl, localRuntime: isDesktopRuntime() });
+  const workspaceDefault = useWorkspaceDefaultModel(workspaceDefaultScope);
+  const newChatDefault = newChatDefaultModel({ workspaceDefault,
+    appDefault: { model: local.prefs.defaultModel, variant: local.prefs.modelVariant ?? null } });
+  const newTaskModel = newChatDefault.model;
+  const newTaskVariant = newChatDefault.variant;
+  useWorkspaceDefaultModelSync({ endpoint: selectedWorkspaceEndpoint, connected: !selectedWorkspaceError,
+    model: newTaskModel, variant: newTaskVariant });
+  const changeNewTaskModel = useCallback((model: ModelRef, variant: string | null = null) => {
+    const scope = workspaceModelScope({ profileId: modelProfileId,
+      workspaceId: selectedWorkspaceEndpoint?.workspaceId ?? selectedWorkspaceId, engineUrl, localRuntime: isDesktopRuntime() });
+    if (scope) {
+      if (!setWorkspaceDefaultModel(scope, model, variant)) toast.error("Folder default could not be saved.");
+    } else if (!selectedWorkspaceId) {
+      local.setPrefs((previous) => ({ ...previous, defaultModel: model, modelVariant: variant }));
+    }
+  }, [modelProfileId, selectedWorkspaceEndpoint?.workspaceId, selectedWorkspaceId, engineUrl, local]);
+  const routeNavigationRef = useRef({ locationKey: location.key, generation: 0 });
+  if (routeNavigationRef.current.locationKey !== location.key) {
+    routeNavigationRef.current = {
+      locationKey: location.key,
+      generation: routeNavigationRef.current.generation + 1,
+    };
+  }
+  const selectedConversationRef = useRef({
+    workspaceId: selectedWorkspaceId,
+    sessionId: selectedSessionId,
+    draftScope: sessionDraftScope,
+    location: `${location.pathname}${location.search}`,
+    locationKey: location.key,
+    navigationGeneration: routeNavigationRef.current.generation,
+  });
+  selectedConversationRef.current = {
+    workspaceId: selectedWorkspaceId,
+    sessionId: selectedSessionId,
+    draftScope: sessionDraftScope,
+    location: `${location.pathname}${location.search}`,
+    locationKey: location.key,
+    navigationGeneration: routeNavigationRef.current.generation,
+  };
+  const canPrefetchSelectedWorkspace = Boolean(engineApi && selectedWorkspaceEndpoint && !selectedWorkspaceError);
+  const prefetchRuntimeWorkspaceId = selectedWorkspaceEndpoint?.workspaceId;
+  const cancelOpeningPrefetchRef = useRef<(() => void) | undefined>(undefined);
+  const handlePrefetchSession = useCallback((workspaceId: string, sessionId: string) => {
+    if (workspaceId !== selectedWorkspaceId || !canPrefetchSelectedWorkspace || !prefetchRuntimeWorkspaceId || !selectedWorkspaceServerToken
+      || !sessionsByWorkspaceIdRef.current[workspaceId]?.some((session) => session.id === sessionId)) return;
+    const endpoint = { engineUrl: engineUrl.trim(), token: selectedWorkspaceServerToken.trim() };
+    const cancel = prefetchOpeningSessionHistory(getReactQueryClient(), {
+      ...sessionHistoryIdentity({ draftScope: sessionDraftScope, engineUrl: endpoint.engineUrl, runtimeWorkspaceId: prefetchRuntimeWorkspaceId, sessionId }),
+      sessionId,
+      authToken: endpoint.token,
+      readSnapshot: (signal, window) => composeNativeSessionHistory(endpoint, sessionId, { ...window, signal }),
+    });
+    if (cancel) cancelOpeningPrefetchRef.current = cancel;
+    return cancel;
+  }, [selectedWorkspaceId, canPrefetchSelectedWorkspace, prefetchRuntimeWorkspaceId, engineUrl, selectedWorkspaceServerToken, sessionsByWorkspaceIdRef]);
+  useEffect(() => () => {
+    cancelOpeningPrefetchRef.current?.();
+    cancelOpeningPrefetchRef.current = undefined;
+  }, [handlePrefetchSession]);
+  const providerListQuery = useProviderListQuery({
+    client: engineApi,
+    baseUrl: engineUrl,
+    directory: selectedWorkspaceRoot || undefined,
+  });
+  const connectSessionId = useWorkbenchStore((state) => selectedSessionId && state.focusedPane === "secondary"
+    && state.secondary?.workspaceId === selectedWorkspaceId
+    ? state.secondary.sessionId
+    : selectedSessionId);
+  useSessionMcpReauth({
+    client: selectedWorkspaceEndpoint?.client ?? null,
+    workspaceId: selectedWorkspaceEndpoint?.workspaceId ?? null,
+    engineApi,
+    directory: selectedWorkspaceRoot,
+    engineReloadBusy: reloadCoordinator.reloadBusy,
+  });
+  const newTaskAgent = local.prefs.selectedAgent;
+  const setNewTaskAgent = useCallback(
+    (agent: string | null) => {
+      local.setPrefs((previous) => ({ ...previous, selectedAgent: agent }));
+    },
+    [local.setPrefs],
+  );
+  const agentSessionId = useWorkbenchStore((state) => selectedSessionId && state.focusedPane === "secondary" && state.secondary
+    ? state.secondary.sessionId
+    : selectedSessionId);
+  const { selectedAgent, setAgent: setSelectedAgent } = useSessionAgentSelection({
+    sessionId: agentSessionId,
+    fallbackAgent: newTaskAgent,
+    onFallbackAgentChange: setNewTaskAgent,
+  });
+  const [createWorkspaceOpen, setCreateWorkspaceOpen] = useState(false);
+  const [createWorkspaceBusy, setCreateWorkspaceBusy] = useState(false);
+  const [createWorkspaceError, setCreateWorkspaceError] = useState<string | null>(null);
+  const [renameWorkspaceId, setRenameWorkspaceId] = useState<string | null>(null);
+  const [renameWorkspaceTitle, setRenameWorkspaceTitle] = useState("");
+  const [renameWorkspaceBusy, setRenameWorkspaceBusy] = useState(false);
+  const [paletteAccessibleTargets, setPaletteAccessibleTargets] = useState<OpenTarget[]>([]);
+  const [providers, setProviders] = useState<ProviderListItem[]>([]);
+  const [providerDefaults, setProviderDefaults] = useState<Record<string, string>>({});
+  const [providerConnectedIds, setProviderConnectedIds] = useState<string[]>([]);
+  const [disabledProviderIds, setDisabledProviderIds] = useState<string[]>([]);
+  const [refreshVersion, bumpRefreshVersion] = useReducer((value: number) => value + 1, 0);
+  useEffect(() => {
+    window.addEventListener(refreshRequestedEvent, bumpRefreshVersion);
+    return () => window.removeEventListener(refreshRequestedEvent, bumpRefreshVersion);
+  }, []);
+
+  useEffect(() => {
+    setPaletteAccessibleTargets([]);
+    if (selectedSessionId && !window.matchMedia("(pointer: coarse)").matches) {
+      useComposerStateStore.setState({ pendingFocusSessionId: selectedSessionId });
+    }
+  }, [selectedSessionId, selectedWorkspaceId]);
+
+  const activeReloadBlockingSessions = useMemo(
+    () =>
+      Object.values(sessionsByWorkspaceId)
+        .flat()
+        .flatMap((session) => {
+          if (!isActiveSessionStatus(getSessionStatus(session))) return [];
+          const id = String(session?.id ?? "");
+          if (!id) return [];
+          return [{
+            id,
+            title:
+              String(session?.title ?? session?.slug ?? session?.id ?? "").trim() ||
+              t("session.untitled"),
+          }];
+        }),
+    [sessionsByWorkspaceId],
+  );
+  const selectSessionChildIds = useMemo(createSessionChildIdsSelector, []);
+  const sessionChildIdsByWorkspaceId = useSessionActivityStore(selectSessionChildIds);
+  const selectedInteractionSessionIds = useMemo(() => {
+    const selected = selectedSessionId?.trim();
+    if (!selected) return [];
+    const sessions = sessionsByWorkspaceId[selectedWorkspaceId] ?? [];
+    const children = sessionChildIdsByWorkspaceId[selectedWorkspaceEndpoint?.workspaceId ?? selectedWorkspaceId];
+    return [selected, ...getSessionDescendantIds(sessions, selected, children)];
+  }, [selectedSessionId, selectedWorkspaceId, selectedWorkspaceEndpoint?.workspaceId, sessionsByWorkspaceId, sessionChildIdsByWorkspaceId]);
+  const activeSelectedWorkspaceSessionIds = useMemo(
+    () => Array.from(new Set([
+      ...selectedInteractionSessionIds,
+      ...(sessionsByWorkspaceId[selectedWorkspaceId] ?? []).flatMap((session) => {
+        if (!isActiveSessionStatus(getSessionStatus(session))) return [];
+        const id = String(session?.id ?? "").trim();
+        return id ? [id] : [];
+      }),
+    ])),
+    [selectedInteractionSessionIds, selectedWorkspaceId, sessionsByWorkspaceId],
+  );
+  useEffect(() => {
+    if (!isDesktopRuntime() || selectedWorkspace?.workspaceType !== "local") return;
+    let cancelled = false;
+    let checking = false;
+    const interval = window.setInterval(async () => {
+      if (checking || document.visibilityState !== "visible") return;
+      checking = true;
+      try {
+        const info = await jidaiServerInfo();
+        if (cancelled || !info.running || info.generation === jidaiServerHostInfoState?.generation) return;
+        await refreshRouteState({ supersede: true });
+      } catch {
+      } finally {
+        checking = false;
+      }
+    }, 10_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [jidaiServerHostInfoState?.generation, refreshRouteState, selectedWorkspace?.workspaceType]);
+
+  const serverEndpointForWorkspace = useCallback((workspace: RouteWorkspace | null | undefined) => {
+    const endpoint = endpointForWorkspace(workspace);
+    return hasServerClient(endpoint) ? endpoint : null;
+  }, [endpointForWorkspace]);
+  const { engineReloadVersion, reloadWorkspaceEngineFromUi } = useEngineReload({
+    client,
+    engineUrl,
+    workspaceId: selectedWorkspaceId,
+    workspace: selectedWorkspace,
+    endpointForWorkspace: serverEndpointForWorkspace,
+    activeReloadBlockingSessions,
+    onError: setRouteError,
+    refreshRouteState,
+  });
+
+  const environmentRuntimeKey = useMemo(
+    () => buildJidaiEnvRuntimeKey({
+      baseUrl: client?.baseUrl ?? null,
+      pid: jidaiServerHostInfoState?.pid ?? null,
+      port: jidaiServerHostInfoState?.port ?? null,
+    }),
+    [client?.baseUrl, jidaiServerHostInfoState?.pid, jidaiServerHostInfoState?.port],
+  );
+
+  const handleApplyEnvironmentChanges = useCallback(async () => {
+    if (!isDesktopRuntime()) {
+      throw new Error(t("settings.environment.apply_unavailable"));
+    }
+    if (activeReloadBlockingSessions.length > 0) {
+      throw new Error(t("settings.environment.apply_blocked_active_tasks"));
+    }
+    if (!selectedWorkspaceRoot) {
+      throw new Error(t("settings.environment.apply_no_local_workspace"));
+    }
+    const reloaded = await reloadWorkspaceEngineFromUi();
+    if (!reloaded) {
+      throw new Error(t("app.error_connect_first"));
+    }
+  }, [activeReloadBlockingSessions.length, reloadWorkspaceEngineFromUi, selectedWorkspaceRoot]);
+
+  const pendingConversation = pendingConversationForRoute(pendingConversations, requestedPendingId, sessionDraftScope, selectedWorkspaceId, location.pathname === "/session");
+  const workspaceSessionGroups = useMemo(() => {
+    const lists = withPendingSessionPublication(sessionsByWorkspaceId, pendingConversations, sessionDraftScope);
+    return toSessionGroups(workspaces, lists, errorsByWorkspaceId, new Set(retryingWorkspaceIds));
+  }, [errorsByWorkspaceId, retryingWorkspaceIds, sessionsByWorkspaceId, workspaces, pendingConversations]);
+  useEffect(() => {
+    for (const entry of Object.values(pendingConversations)) {
+      if (entry.scope === sessionDraftScope && entry.session && sessionsByWorkspaceId[entry.destination.workspaceId]?.some((session) => session.id === entry.sessionId)) {
+        acknowledgePendingSession(sessionDraftScope, entry.destination.workspaceId, entry.session.id);
+      }
+    }
+  }, [sessionsByWorkspaceId, pendingConversations]);
+  useEffect(() => {
+    if (!pendingConversation?.sessionId) return;
+    carryDraftBrowser(pendingConversation.sessionId);
+    writeLastSessionFor(pendingConversation.destination.workspaceId, pendingConversation.sessionId);
+    navigateToWorkspaceSession(pendingConversation.destination.workspaceId, pendingConversation.sessionId);
+  }, [pendingConversation?.sessionId, pendingConversation?.destination.workspaceId, navigateToWorkspaceSession]);
+  useSessionGroupSync({ workspaces, endpointForWorkspace: serverEndpointForWorkspace });
+  const selectedWorkspaceGroupState = sessionManagementStore((state) => (
+    selectedWorkspaceId ? state.groupsByWorkspace[selectedWorkspaceId] : undefined
+  ));
+  const assignSessionToGroup = sessionManagementStore((state) => state.assignGroup);
+  const currentSessionPinned = sessionManagementStore((state) => (
+    selectedSessionId ? state.pinnedIds.includes(selectedSessionId) : false
+  ));
+  const seedWorkspaceActivitySessions = useSessionActivityStore((state) => state.seedWorkspaceSessions);
+  const sessionActivityByWorkspaceId = useSessionActivityStore((state) => state.statusesByWorkspaceId);
+  const sessionWaitingByWorkspaceId = useSessionActivityStore((state) => state.waitingByWorkspaceId);
+  const selectRuntimeAttention = useMemo(createWorkspaceSessionAttentionSelector, []);
+  const selectSidebarAttention = useMemo(createWorkspaceSessionAttentionSelector, []);
+
+  useEffect(() => {
+    for (const group of workspaceSessionGroups) {
+      seedWorkspaceActivitySessions(group.workspace.id, group.sessions);
+    }
+  }, [seedWorkspaceActivitySessions, workspaceSessionGroups]);
+
+  const attentionLocale = currentLocale();
+  const sideChats = useWorkbenchStore((state) => state.sideChats);
+  const sideChatLinkFor = useCallback((parent: { workspaceId: string; sessionId: string } | null | undefined, workspaceId: string, owned = false): SessionLink | undefined => {
+    if (!parent || parent.workspaceId !== workspaceId) return undefined;
+    if (!canLinkSessionTo(sessionsByWorkspaceIdRef.current[workspaceId] ?? [], parent.sessionId)) return undefined;
+    return { kind: "side", parentID: parent.sessionId, ...(owned ? { owned: true } : {}) };
+  }, [sessionsByWorkspaceIdRef]);
+  const computerRequests = useComputerStore((state) => state.requests);
+  const resolveBaseSessionAttention = useCallback((
+    selectAttention: typeof selectRuntimeAttention, requests?: typeof computerRequests,
+  ) => {
+    const statusById: Record<string, string> = {};
+    const labelById: Record<string, string> = {};
+    const sourceById: Record<string, "child" | "descendant"> = {};
+    const kindById: Record<string, SessionWaitingKind> = {};
+    for (const group of workspaceSessionGroups) {
+      const attention = selectAttention(group.sessions, {
+        statuses: sessionActivityByWorkspaceId[group.workspace.id],
+        waiting: sessionWaitingByWorkspaceId[group.workspace.id],
+        childIds: sessionChildIdsByWorkspaceId[group.workspace.id],
+        computerRequests: requests,
+      });
+      for (const session of group.sessions) {
+        const entry = attention.get(session.id);
+        if (!entry) continue;
+        statusById[session.id] = sessionAttentionSidebarStatus(entry);
+        const kind = entry.blockedBy?.kind ?? (requests?.[session.id] ? "permission" : sessionWaitingByWorkspaceId[group.workspace.id]?.[session.id]);
+        if (entry.status === "waiting" && kind) kindById[session.id] = kind;
+        if (entry.blockedBy) {
+          labelById[session.id] = sessionAttentionLabel(entry.blockedBy);
+          sourceById[session.id] = entry.blockedBy.relationship;
+        }
+      }
+    }
+    return { statusById, labelById, sourceById, kindById };
+  }, [attentionLocale, sessionActivityByWorkspaceId, sessionWaitingByWorkspaceId, sessionChildIdsByWorkspaceId, workspaceSessionGroups]);
+  const runtimeRunAttention = useMemo(() => resolveBaseSessionAttention(selectRuntimeAttention), [resolveBaseSessionAttention, selectRuntimeAttention]);
+  const unrolledSidebarAttention = useMemo(() => resolveBaseSessionAttention(
+    selectSidebarAttention, Object.keys(computerRequests).length ? computerRequests : undefined,
+  ), [computerRequests, resolveBaseSessionAttention, selectSidebarAttention]);
+  const sidebarSessionAttention = useMemo(() => {
+    const { statusById } = unrolledSidebarAttention;
+    return {
+      ...unrolledSidebarAttention,
+      statusById: withSideChatActivity(statusById, sideChats, workspaceSessionGroups),
+    };
+  }, [sideChats, unrolledSidebarAttention, workspaceSessionGroups]);
+  const sidebarSessionStatusById = sidebarSessionAttention.statusById;
+  const selectedSidebarSession = useMemo(() => {
+    if (!selectedWorkspaceId || !selectedSessionId) return null;
+    return workspaceSessionGroups.find((group) => group.workspace.id === selectedWorkspaceId)
+      ?.sessions.find((session) => session?.id === selectedSessionId) ?? null;
+  }, [selectedSessionId, selectedWorkspaceId, workspaceSessionGroups]);
+  const archiveSessionRef = useRef<((sessionId: string, archived: boolean, workspaceId: string) => Promise<unknown>) | null>(null);
+  const currentSessionArchived = (selectedSidebarSession?.time?.archived ?? 0) > 0;
+  const currentSessionArchive = useMemo(() => {
+    const sessionId = selectedSidebarSession?.id;
+    const workspaceId = selectedWorkspaceId;
+    if (!sessionId || !workspaceId || !engineApi) return undefined;
+    return {
+      archived: currentSessionArchived,
+      toggle: () => { void archiveSessionRef.current?.(sessionId, !currentSessionArchived, workspaceId); },
+    };
+  }, [currentSessionArchived, engineApi, selectedSidebarSession?.id, selectedWorkspaceId]);
+
+  const sidebarActiveWorkspaceId = useMemo(() => {
+    const sessionId = selectedSessionId?.trim() ?? "";
+    if (sessionId) {
+      const owner = workspaceSessionGroups.find((group) =>
+        group.sessions.some((session) => session?.id === sessionId),
+      );
+      if (owner?.workspace.id) return owner.workspace.id;
+    }
+    return selectedWorkspaceId;
+  }, [selectedSessionId, selectedWorkspaceId, workspaceSessionGroups]);
+
+  const workspaceConnectionStateById: Record<string, WorkspaceConnectionState> = workspaceConnectionOverrides;
+  useSessionHistoryRuntimeOwners(workspaces.flatMap((workspace) => {
+    if (connectionPending) return [];
+    const connection = workspaceConnectionStateById[workspace.id];
+    const runtime = resolveWorkbenchPaneEndpoint({
+      workspaceId: workspace.id,
+      workspaceTitle: workspaceLabel(workspace),
+      workspace,
+      endpoint: endpointForSessionWorkspace(workspace),
+      connectionError: connection?.status === "error" ? connection.message : errorsByWorkspaceId[workspace.id]?.trim(),
+    });
+    if (runtime.status === "unavailable") return [];
+    return [{ owner: sessionHistoryRuntimeOwner({ draftScope: sessionDraftScope,
+      engineUrl: runtime.endpoint.engineUrl, runtimeWorkspaceId: runtime.endpoint.workspaceId }),
+      authToken: runtime.endpoint.token }];
+  }));
+
+  const mcpConnectedCount = useMcpConnectedCount(engineApi, selectedWorkspaceRoot);
+  const { providerCatalog, modelVariantLabel, modelBehaviorOptions, modelVariantValue } =
+    useModelBehavior({
+      providerList: providerListQuery.data,
+      defaultModel: local.prefs.defaultModel,
+      modelVariant: local.prefs.modelVariant ?? null,
+    });
+  const newTaskBehavior = useMemo(() => getModelBehaviorSummary(newTaskModel?.providerID ?? "",
+    newTaskModel ? providerCatalog[newTaskModel.providerID]?.[newTaskModel.modelID] : undefined, newTaskVariant), [newTaskModel, newTaskVariant, providerCatalog]);
+  const engineRootEndpoint = useMemo(
+    () => (isDesktopRuntime() && !loading && workspaces.length === 0
+      ? resolveEngineRootEndpoint({ baseUrl, token })
+      : null),
+    [baseUrl, loading, token, workspaces.length],
+  );
+  const providerAuthClient = useMemo(() => {
+    if (engineApi || !engineRootEndpoint) return engineApi;
+    return createClient(engineRootEndpoint.engineUrl, undefined, { token: engineRootEndpoint.token, mode: "jidai" });
+  }, [engineRootEndpoint, engineApi]);
+  const engineRootServer = useMemo(
+    () => (engineRootEndpoint && client ? { baseUrl, token, client } : null),
+    [baseUrl, client, engineRootEndpoint, token],
+  );
+  const {
+    store: sessionProviderAuthStore,
+    snapshot: sessionProviderAuthSnapshot,
+    refreshModels,
+  } = useSessionProviderAuth({
+    engineApi: providerAuthClient,
+    engineUrl: engineUrl || (engineRootEndpoint?.engineUrl ?? ""),
+    providers,
+    providerDefaults,
+    providerConnectedIds,
+    disabledProviderIds,
+    selectedWorkspace,
+    selectedWorkspaceEndpoint,
+    selectedWorkspaceRoot,
+    engineRootServer,
+    localServerHostToken: jidaiServerHostInfoState?.hostToken?.trim() ?? "",
+    localServerGeneration: jidaiServerHostInfoState?.generation ?? null,
+    setProviders,
+    setProviderDefaults,
+    setProviderConnectedIds,
+    setDisabledProviderIds,
+  });
+  const handleModelPickerOpen = useCallback(() => { void refreshModels(); }, [refreshModels]);
+  const modelPicker = useModelPicker({
+    client: engineApi,
+    baseUrl: engineUrl,
+    workspaceRoot: selectedWorkspaceRoot,
+    onOpen: handleModelPickerOpen,
+    disabledProviders: disabledProviderIds,
+  });
+  const [modelPickerSessionId, setModelPickerSessionId] = useState<string | null>(null);
+  const modelPickerSelection = useSessionModelStore((state) =>
+    modelPickerSessionId ? state.bySessionId[modelPickerSessionId] ?? null : null,
+  );
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
+      setModelPickerSessionId(typeof detail?.sessionId === "string" ? detail.sessionId : null);
+    };
+    window.addEventListener(openModelPickerEvent, handler);
+    return () => window.removeEventListener(openModelPickerEvent, handler);
+  }, []);
+  const selectedSessionModelSelection = useSessionModelStore((state) =>
+    (selectedSessionId ? state.bySessionId[selectedSessionId] ?? null : null),
+  );
+  const activeComposerModel = selectedSessionModelSelection?.model ?? (selectedSessionId ? local.prefs.defaultModel : newTaskModel) ?? null;
+  const modelDisplayScope = workspaceDefaultScope ? JSON.stringify([sessionDraftScope, workspaceDefaultScope]) : null;
+  const rememberedModelTitles = useMemo(() => readModelDisplayMemory(modelDisplayScope ?? ""), [modelDisplayScope]);
+  useEffect(() => {
+    if (!modelDisplayScope) return;
+    const selected = modelPicker.knownOptions.find((option) => option.providerID === activeComposerModel?.providerID
+      && option.modelID === activeComposerModel.modelID);
+    if (selected) rememberModelDisplayNames(modelDisplayScope, rememberedModelTitles, [selected]);
+  }, [modelDisplayScope, rememberedModelTitles, modelPicker.knownOptions, activeComposerModel]);
+  const modelAvailabilityGate = useMemo(() => createUnavailableConfirmationGate(), []);
+  const [availabilityRecheckTick, bumpAvailabilityRecheck] = useReducer(
+    (value: number) => value + 1,
+    0,
+  );
+  const resolveModelAvailability = useCallback((model: ModelRef | null): ModelAvailability =>
+    modelAvailabilityGate.confirm(model, computeModelAvailability(model, {
+      workspaceReady: Boolean(selectedWorkspaceId && engineApi),
+      loading: loading || providerListQuery.isPlaceholderData || providerListQuery.isError,
+      providerList: providerListQuery.data,
+    })), [availabilityRecheckTick, loading, modelAvailabilityGate, engineApi, providerListQuery.isPlaceholderData, providerListQuery.isError, providerListQuery.data, selectedWorkspaceId]);
+  useEffect(() => {
+    const delay = modelAvailabilityGate.nextRecheckDelay();
+    if (delay === null || delay === 0) return;
+    const timer = window.setTimeout(() => bumpAvailabilityRecheck(), delay + 16);
+    return () => window.clearTimeout(timer);
+  }, [modelAvailabilityGate, resolveModelAvailability]);
+  const selectedModelUnavailable =
+    resolveModelAvailability(newTaskModel).status === "unavailable";
+  const activeComposerAvailability = resolveModelAvailability(activeComposerModel);
+  const activeComposerTargetsSession = Boolean(selectedSessionModelSelection && selectedSessionId);
+  const selectedModelUnavailableKey = activeComposerAvailability.status === "unavailable" && activeComposerModel
+    ? `${activeComposerTargetsSession ? selectedSessionId : "default"}:${activeComposerModel.providerID}:${activeComposerModel.modelID}`
+    : null;
+  const autoOpenedUnavailableModelRef = useRef<string | null>(null);
+  const nobodyHasChosen = !activeComposerTargetsSession && activeComposerModel?.providerID === DEFAULT_MODEL.providerID;
+
+  useEffect(() => {
+    if (!selectedModelUnavailableKey || activityRouteActive) {
+      autoOpenedUnavailableModelRef.current = null;
+      return;
+    }
+    if (nobodyHasChosen) {
+      const list = providerListQuery.data;
+      const provider = list?.all.find((entry) => list.connected.includes(entry.id) && Object.keys(entry.models).length > 0);
+      const modelID = provider && (list?.default[provider.id] ?? Object.keys(provider.models)[0]);
+      if (provider && modelID) changeNewTaskModel({ providerID: provider.id, modelID }, null);
+      return;
+    }
+    if (autoOpenedUnavailableModelRef.current === selectedModelUnavailableKey) return;
+    autoOpenedUnavailableModelRef.current = selectedModelUnavailableKey;
+    const targetSessionId = selectedSessionId;
+    const openPicker = () => {
+      const editor = document.activeElement;
+      if (isElectronRuntime() && !targetSessionId
+        && editor?.matches("[data-composer-editor]") && editor.textContent?.trim()) return;
+      window.dispatchEvent(new CustomEvent(openComposerModelPickerEvent, { detail: { sessionId: targetSessionId ?? undefined, focusAlternative: true } }));
+    };
+    openPicker();
+  }, [activityRouteActive, activeComposerTargetsSession, changeNewTaskModel, providerListQuery.data, selectedModelUnavailableKey, selectedSessionId, workspaceDefault]);
+
+  const hasUsableModel = Boolean(activeComposerModel && !selectedModelUnavailable);
+  const canCreateTask = Boolean(
+    engineApi &&
+      selectedWorkspaceId &&
+      !loading &&
+      !selectedWorkspaceError &&
+      !selectedModelUnavailable,
+  );
+
+  const {
+    activePermission,
+    permissionReplyBusy,
+    respondPermission,
+    activeQuestion,
+    questionReplyBusy,
+    respondQuestion,
+    todos,
+  } = useSessionInteractions({
+    client: engineApi,
+    workspaceId: selectedWorkspaceEndpoint?.workspaceId ?? selectedWorkspaceId,
+    sessionId: selectedSessionId,
+    interactionSessionIds: selectedInteractionSessionIds,
+    workspaceRoot: selectedWorkspaceRoot,
+    rememberFileSend: selectedWorkspaceEndpoint?.client?.rememberFileSend,
+  });
+  const permissionSourceId = activePermission?.sessionID;
+  const permissionSource = (sessionsByWorkspaceId[selectedWorkspaceId] ?? []).find(session => session.id === permissionSourceId);
+  const activePermissionSourceTitle = permissionSourceId && permissionSourceId !== selectedSessionId
+    ? (String(permissionSource?.title ?? permissionSource?.slug ?? "").trim() || t("session.subagent_task"))
+    : null;
+  const modelUnavailableMessage = nobodyHasChosen
+      ? t("models.none_chosen")
+      : selectedModelUnavailable
+      ? t("models.model_unavailable_short")
+      : null;
+  const disabledProvidersEndpointClient = selectedWorkspaceEndpoint?.client ?? null;
+  const disabledProvidersWorkspaceId = selectedWorkspaceEndpoint?.workspaceId ?? null;
+  const disabledProvidersWorkspaceType = selectedWorkspace?.workspaceType ?? "local";
+  useEffect(() => {
+    if (!engineApi) {
+      setProviders([]);
+      setProviderDefaults({});
+      setProviderConnectedIds([]);
+      return;
+    }
+
+    let cancelled = false;
+
+    const applyProviderState = (value: ProviderListResponse) => {
+      if (cancelled) return;
+      setProviders((value.all ?? []) as ProviderListItem[]);
+      setProviderConnectedIds(value.connected ?? []);
+    };
+
+    void (async () => {
+      let disabledProviders: string[] = [];
+      try {
+        disabledProviders = await readManagedDisabledProviders({
+          engineApi,
+          jidaiClient: disabledProvidersEndpointClient,
+          workspaceId: disabledProvidersWorkspaceId,
+          workspaceType: disabledProvidersWorkspaceType,
+          directory: selectedWorkspaceRoot || undefined,
+        });
+        if (!cancelled) setDisabledProviderIds(disabledProviders);
+      } catch {
+      }
+
+      try {
+        applyProviderState(
+          filterProviderList(
+            await ensureProviderListQuery(getReactQueryClient(), {
+              client: engineApi,
+              baseUrl: engineUrl,
+              directory: selectedWorkspaceRoot || undefined,
+            }),
+            disabledProviders,
+          ),
+        );
+      } catch {
+        if (cancelled) return;
+        setProviders([]);
+        setProviderDefaults({});
+        setProviderConnectedIds([]);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [engineUrl, engineApi, selectedWorkspaceRoot, refreshVersion, disabledProvidersEndpointClient, disabledProvidersWorkspaceId, disabledProvidersWorkspaceType]);
+
+  const modelLabel = local.prefs.defaultModel
+    ? resolveModelDisplayName(local.prefs.defaultModel.modelID)
+    : t("session.default_model");
+
+  const listSlashCommands = useCallback(async (): Promise<SlashCommandOption[]> => {
+    void engineReloadVersion;
+    if (!engineApi) return [];
+    return (await listCommands(engineApi, selectedWorkspaceRoot || undefined)).filter(isOfferedCommand);
+  }, [engineReloadVersion, engineApi, selectedWorkspaceRoot]);
+
+  const listAgents = useCallback(async () => {
+    void engineReloadVersion;
+    if (!engineApi) return [];
+    const list = unwrap(await engineApi.app.agents());
+    return list.filter(isLibraryAgent);
+  }, [engineReloadVersion, engineApi]);
+
+  const handleOpenSettings = useCallback((route = "/settings/general", workspaceId = sidebarActiveWorkspaceId) => {
+    const sessionId = workspaceId === sidebarActiveWorkspaceId ? connectSessionId : null;
+    const tab = route.replace(/^\/settings\/?/, "").replace(/^\/+|\/+$/g, "") || "general";
+    const target = workspaceId ? workspaceSettingsRoute(workspaceId, tab) : route;
+    writeActiveWorkspaceId(workspaceId || null);
+    navigate(target, { state: { workspaceId, sessionId } });
+  }, [navigate, connectSessionId, sidebarActiveWorkspaceId]);
+
+  const handleOpenExtensions = useCallback((path = "", workspaceId = sidebarActiveWorkspaceId, add?: "connection" | "skill") => {
+    const sessionId = workspaceId === sidebarActiveWorkspaceId ? selectedSessionId : null;
+    const extensionPath = path
+      .replace(/^\/settings\/extensions\/?/, "")
+      .replace(/^\/extensions\/?/, "")
+      .replace(/^\/+|\/+$/g, "")
+      .replace(/^mcp$/, "mcps");
+    const target = workspaceId
+      ? workspaceExtensionsRoute(workspaceId, extensionPath)
+      : globalExtensionsRoute(extensionPath);
+    writeActiveWorkspaceId(workspaceId || null);
+    const connectorFromNewSession = !selectedSessionId && Boolean(workspaceId) && workspaceId === selectedWorkspaceId
+      && (location.pathname === "/session" || location.pathname === workspaceSessionRoute(workspaceId));
+    const connectorDraftGroup = connectorFromNewSession ? new URLSearchParams(location.search).get("draftGroup") : null;
+    navigate(add ? `${target}?add=${add}` : target, { state: { workspaceId, sessionId, connectorFromNewSession, connectorDraftGroup } });
+  }, [location.pathname, location.search, navigate, selectedSessionId, selectedWorkspaceId, sidebarActiveWorkspaceId]);
+
+  const extensionsMainOpen = /^\/(?:workspace\/[^/]+\/)?extensions(?:\/|$)/.test(location.pathname);
+  const [libraryHeaderActionsTarget, setLibraryHeaderActionsTarget] = useState<HTMLDivElement | null>(null);
+
+  const surfaceProps = useMemo(() => {
+    if ((!client) || !selectedWorkspaceId || !selectedSessionId || !engineUrl || !token || !engineApi) {
+      return null;
+    }
+
+    let sessionOwnedByOtherWorkspace = false;
+    for (const [workspaceId, sessions] of Object.entries(sessionsByWorkspaceId)) {
+      if (workspaceId === selectedWorkspaceId) continue;
+      if ((sessions ?? []).some((session) => session?.id === selectedSessionId)) {
+        sessionOwnedByOtherWorkspace = true;
+        break;
+      }
+    }
+    if (sessionOwnedByOtherWorkspace) {
+      return null;
+    }
+
+    return {
+      workspaceRoot: selectedWorkspaceRoot,
+      draftScope: sessionDraftScope,
+      developerMode,
+      modelLabel,
+      onModelClick: (sessionId?: string) => {
+        setModelPickerSessionId(sessionId ?? null);
+        modelPicker.setQuery("");
+        modelPicker.setOpen(true);
+      },
+      providerCatalog,
+      modelPickerOpen: modelPicker.compactOpen,
+      modelOptions: modelPicker.options,
+      modelUnavailable: selectedModelUnavailable,
+      modelUnavailableMessage,
+      resolveModelAvailability,
+      selectedModel: local.prefs.defaultModel ?? { providerID: "", modelID: "" },
+      onModelPickerOpenChange: (open: boolean) => {
+        modelPicker.setCompactOpen(open);
+        if (open) {
+          void refreshModels();
+        }
+      },
+      onModelChange: () => {
+        modelPicker.setCompactOpen(false);
+      },
+      providerConnectedCount: hasUsableModel ? 1 : providerConnectedIds.length,
+      onOpenSettingsSection: (section: ComposerSettingsSection) => {
+        openComposerConfigure(section, {
+          openLibrary: handleOpenExtensions,
+          openSettings: handleOpenSettings,
+        });
+      },
+      onOpenLibraryDetail: (detailId: string) => handleOpenExtensions(encodeURIComponent(detailId)),
+      onSendDraft: async (draft: ComposerDraft, sessionId: string, onPrepared?: (text?: string) => void, agent?: string | null, origin: TaskTurnOrigin = "composer", onTurnStarted?: (turn: TrackedTaskTurn) => void): Promise<SubmissionResult> => {
+        const targetSessionId = sessionId.trim() || selectedSessionId;
+        if (!targetSessionId) return { outcome: "cancelled" };
+        const generation = getQueuedSendGeneration(targetSessionId);
+        const assertCurrent = () => {
+          assertQueuedSendCurrent(targetSessionId, generation);
+          if (sessionWorkHeld(engineUrl, targetSessionId)) throw new Error("This conversation is being archived.");
+        };
+        const text = (draft.resolvedText ?? draft.text).trim();
+        if (!text && draft.attachments.length === 0) {
+          return { outcome: "cancelled" };
+        }
+        assertCurrent();
+        return reloadCoordinator.withEngineReady(selectedWorkspaceId, async () => {
+          assertCurrent();
+          await ensurePendingConversationGroup(sessionDraftScope, selectedWorkspaceId, targetSessionId, assignNewSessionGroup);
+          assertCurrent();
+          const sessionModelSelection = getSessionModelSelection(targetSessionId);
+          const sendModel = sessionModelSelection?.model ?? local.prefs.defaultModel;
+          const sendVariant = sessionModelSelection ? sessionModelSelection.variant : modelVariantValue;
+          const sendAgent = agent === undefined ? getSessionAgentSelection(targetSessionId, newTaskAgent) : agent;
+          if (resolveModelAvailability(sendModel ?? null).status === "unavailable") {
+            throw new Error("Selected model is unavailable. Choose another model before sending.");
+          }
+
+          assertCurrent();
+          const promptClient = draft.mode === "shell" || draft.command || isEngineV2BaseUrl(engineUrl)
+            ? engineApi
+            : createClient(engineUrl, selectedWorkspaceRoot || undefined,
+              { token: selectedWorkspaceServerToken, mode: "jidai" }, { desktopTransport: "main" });
+          if (unwrap(await promptClient.session.get({ sessionID: targetSessionId })).time.archived) {
+            throw new Error("This session is archived. Restore it before sending.");
+          }
+          assertCurrent();
+          await sendWithRevertRollback({
+            assertCurrent,
+            revertMessageId: draft.revertMessageId,
+            abort: () => withTaskTurnInterruption(engineUrl, targetSessionId, "superseded", () =>
+              abortSessionSafe(engineApi, targetSessionId, selectedWorkspaceRoot || undefined, {
+                source: "session.edit_resend.before_revert",
+                initiator: "user",
+                reason: "abort active run before replacing a reverted message",
+              })),
+            revert: async (messageId) => {
+              const reverted = await revertSession(engineApi, targetSessionId, messageId);
+              applySessionRevert(selectedWorkspaceId, reverted);
+            },
+            prompt: async () => {
+              assertCurrent();
+              captureOnboardingEvent("onboarding_composer_submitted", { has_attachments: draft.attachments.length > 0 });
+              captureOnboardingEvent("onboarding_model_resolved", {
+                source: sessionModelSelection ? "session" : sendModel ? "app_default" : "none",
+              });
+              const turn = trackTaskTurn({
+                baseUrl: engineUrl, sessionId: targetSessionId, draft, model: sendModel,
+                origin: draft.revertMessageId ? "edit_resend" : origin, workspaceType: selectedWorkspace?.workspaceType, textLength: text.length,
+              });
+              onTurnStarted?.(turn);
+
+              if (draft.mode === "shell") {
+                onPrepared?.();
+                await turn.send(() => shellInSession(engineApi, targetSessionId, text, { messageID: draft.messageId }));
+                return;
+              }
+
+              const command = draft.command;
+              if (command) {
+                onPrepared?.();
+                const result = await turn.send(() => sendSessionCommand(engineUrl, engineApi, {
+                  sessionID: targetSessionId,
+                  messageID: draft.messageId,
+                  command: command.name,
+                  arguments: command.arguments,
+                }));
+                if (result.error) {
+                  throw new Error(serializeSDKError(result.error));
+                }
+                return;
+              }
+
+              const parts = await draftToParts(draft, selectedWorkspaceRoot, targetSessionId, attachmentEndpoint(selectedWorkspaceEndpoint));
+              assertCurrent();
+              const system = await buildJidaiSessionSystemContext(client, {
+                workspaceId: selectedWorkspaceId,
+                cacheKey: targetSessionId,
+                runtimeKey: environmentRuntimeKey,
+                desktopTransport: isEngineV2BaseUrl(engineUrl) ? undefined : "main",
+              });
+              assertCurrent();
+              onPrepared?.(v2AcknowledgementText(parts));
+              const result = await turn.send(() => sendWithModelUnavailableRetry({
+                request: {
+                  sessionID: targetSessionId,
+                  messageID: draft.messageId,
+                  parts,
+                  model: sendModel ?? undefined,
+                  agent: sendAgent ?? undefined,
+                  ...(sendVariant ? { variant: sendVariant } : {}),
+                  system,
+                },
+                send: (request) => promptClient.session.promptAsync(request),
+                refreshModels: () => ensureProviderListQuery(getReactQueryClient(), {
+                  client: promptClient,
+                  baseUrl: engineUrl,
+                  directory: selectedWorkspaceRoot,
+                  force: true,
+                }),
+                assertCurrent,
+              }));
+              if (result.error) {
+                if (isPromptAdmissionUnknown(result.error)) throw result.error;
+                throw new Error(serializeSDKError(result.error));
+              }
+              if (sendModel && getQueuedSendGeneration(targetSessionId) === generation) {
+                useSessionModelStore.getState().setModel(targetSessionId, sendModel, sendVariant ?? null);
+              }
+            },
+            unrevert: async () => {
+              try {
+                await unrevertSession(engineApi, targetSessionId);
+              } finally {
+                applySessionUnrevert(selectedWorkspaceId, targetSessionId);
+              }
+            },
+            onUnrevertError: (error) => console.warn("[edit-resend] rollback failed", error),
+          });
+          return { outcome: "sent" };
+        });
+      },
+      onOpenConnect: () => handleOpenExtensions(),
+      onDraftChange: () => {
+      },
+      attachmentsEnabled: true,
+      attachmentsDisabledReason: null,
+      modelVariantLabel,
+      modelVariant: modelVariantValue,
+      modelBehaviorOptions,
+      onModelVariantChange: (value: string | null) => {
+        local.setPrefs((previous) => ({ ...previous, modelVariant: value }));
+      },
+      agentLabel: newTaskAgent ? newTaskAgent.charAt(0).toUpperCase() + newTaskAgent.slice(1) : t("session.default_agent"),
+      selectedAgent: newTaskAgent,
+      listAgents,
+      onSelectAgent: setNewTaskAgent,
+      listCommands: listSlashCommands,
+      recentFiles: [],
+      searchFiles: async (query: string) => {
+        const trimmed = query.trim();
+        if (!trimmed) return [];
+        const result = unwrap(
+          await engineApi.find.files({
+            query: trimmed,
+            dirs: "true",
+            limit: 50,
+            directory: selectedWorkspaceRoot || undefined,
+          }),
+        );
+        return result;
+      },
+      onRevertToMessage: async (messageId: string, sessionId: string) => {
+        const targetSessionId = sessionId.trim() || selectedSessionId;
+        if (!targetSessionId) return false;
+        try {
+          const reverted = await withTaskTurnInterruption(engineUrl, targetSessionId, "superseded", async () => {
+            await abortSessionSafe(engineApi, targetSessionId, selectedWorkspaceRoot || undefined, {
+              source: "session.revert_to_message.before_revert",
+              initiator: "user",
+              reason: "abort active run before reverting transcript",
+            });
+            return revertSession(engineApi, targetSessionId, messageId);
+          });
+          applySessionRevert(selectedWorkspaceId, reverted);
+          return true;
+        } catch (error) {
+          console.warn("[revert] failed", error);
+          toast.error(t("session.revert_failed"));
+          return false;
+        }
+      },
+      onRestoreRevertedSession: async (sessionId: string) => {
+        const targetSessionId = sessionId.trim() || selectedSessionId;
+        if (!targetSessionId) return false;
+        try {
+          await unrevertSession(engineApi, targetSessionId);
+          applySessionUnrevert(selectedWorkspaceId, targetSessionId);
+          return true;
+        } catch (error) {
+          console.warn("[unrevert] failed", error);
+          toast.error(t("session.restore_failed"));
+          return false;
+        }
+      },
+      onForkAtMessage: async (messageId: string | null, sessionId: string, isCurrent: () => boolean) => {
+        const targetSessionId = sessionId.trim() || selectedSessionId;
+        if (!targetSessionId) return;
+        const navigationOwner = selectedConversationRef.current;
+        const paneOwner = focusedWorkbenchPaneOwner();
+        const forked = await forkSession(engineApi, targetSessionId, messageId ?? undefined);
+        if (!isCurrent()
+          || selectedConversationRef.current.navigationGeneration !== navigationOwner.navigationGeneration
+          || selectedConversationRef.current.workspaceId !== navigationOwner.workspaceId
+          || selectedConversationRef.current.sessionId !== navigationOwner.sessionId
+          || selectedConversationRef.current.draftScope !== navigationOwner.draftScope
+          || focusedWorkbenchPaneOwner() !== paneOwner) return;
+        const sourceSelection = getSessionModelSelection(targetSessionId);
+        if (sourceSelection) useSessionModelStore.getState().setModel(forked.id, sourceSelection.model, sourceSelection.variant);
+        writeLastSessionFor(selectedWorkspaceId, forked.id);
+        rememberPendingCreatedSession(selectedWorkspaceId, forked.id);
+        setSessionsByWorkspaceId((current) => ({
+          ...current,
+          [selectedWorkspaceId]: mergeWorkspaceRouteSession(current[selectedWorkspaceId] ?? [], forked),
+        }));
+        void reloadWorkspaceSessions(selectedWorkspaceId);
+        navigateToWorkspaceSession(selectedWorkspaceId, forked.id);
+        void refreshRouteState();
+      },
+      onChangeModel: (model: { providerID: string; modelID: string }) => {
+        local.setPrefs((previous) => ({
+          ...previous,
+          defaultModel: model,
+          modelVariant: previous.defaultModel?.providerID === model.providerID && previous.defaultModel.modelID === model.modelID
+            ? previous.modelVariant
+            : null,
+        }));
+      },
+      environmentRuntimeKey,
+      onApplyEnvironmentChanges: isDesktopRuntime() ? handleApplyEnvironmentChanges : undefined,
+    };
+  }, [client, selectedWorkspaceEndpoint?.workspaceId, modelPicker.options, modelPicker.compactOpen, handleOpenExtensions, handleOpenSettings, hasUsableModel, handleApplyEnvironmentChanges, environmentRuntimeKey, local, listAgents, listSlashCommands, modelBehaviorOptions, developerMode, modelLabel, modelUnavailableMessage, modelVariantLabel, modelVariantValue, navigate, providerCatalog, refreshModels, resolveModelAvailability, reloadWorkspaceSessions, reloadCoordinator.withEngineReady, engineUrl, engineApi, providerConnectedIds, newTaskAgent, setNewTaskAgent, selectedSessionId, selectedModelUnavailable, selectedWorkspace, selectedWorkspaceId, selectedWorkspaceRoot, selectedWorkspaceServerToken, sessionsByWorkspaceId, token]);
+  const resolvePaneRuntime = useCallback((session: OpenSessionTab): SessionPagePaneRuntime => {
+    const candidateWorkspace = workspaces.find((candidate) => candidate.id === session.workspaceId);
+    const workspaceTitle = session.workspaceTitle?.trim()
+      || (candidateWorkspace ? workspaceLabel(candidateWorkspace) : session.workspaceId);
+    const connection = candidateWorkspace ? workspaceConnectionStateById[candidateWorkspace.id] : undefined;
+    const workspaceError = candidateWorkspace ? errorsByWorkspaceId[candidateWorkspace.id]?.trim() : undefined;
+    const paneEndpoint = resolveWorkbenchPaneEndpoint({
+      workspaceId: session.workspaceId,
+      workspaceTitle,
+      workspace: candidateWorkspace,
+      endpoint: endpointForSessionWorkspace(candidateWorkspace),
+      connectionError: connection?.status === "error" ? connection.message : workspaceError,
+    });
+    if (paneEndpoint.status === "unavailable") return paneEndpoint;
+    const { endpoint, workspace } = paneEndpoint;
+
+    if (paneEndpoint.workspaceId === selectedWorkspaceId && surfaceProps) {
+      return {
+        status: "ready",
+        workspaceId: paneEndpoint.workspaceId,
+        workspaceTitle: paneEndpoint.workspaceTitle,
+        workspaceRoot: selectedWorkspaceRoot,
+        workspaceType: paneEndpoint.workspaceType,
+        runtimeWorkspaceId: endpoint.workspaceId,
+        engineUrl: endpoint.engineUrl,
+        jidaiToken: endpoint.token,
+        client: endpoint.client,
+        environmentClient: client,
+        surface: surfaceProps,
+      };
+    }
+
+    if (!surfaceProps) {
+      return {
+        status: "unavailable",
+        workspaceId: paneEndpoint.workspaceId,
+        workspaceTitle: paneEndpoint.workspaceTitle,
+        message: "The conversation runtime is still preparing.",
+      };
+    }
+
+    const workspaceRoot = paneEndpoint.workspaceRoot;
+    const createEngineClient = isEngineV2BaseUrl(endpoint.engineUrl) ? createClientV2 : createClient;
+    const workspaceEngineClient = createEngineClient(
+      endpoint.engineUrl,
+      workspaceRoot || undefined,
+      { token: endpoint.token, mode: "jidai" },
+    );
+    const scopedSurface = {
+      ...surfaceProps,
+      workspaceRoot,
+      modelUnavailable: false,
+      modelUnavailableMessage: null,
+      resolveModelAvailability: undefined,
+      onOpenSettingsSection: (section: ComposerSettingsSection) => {
+        openComposerConfigure(section, {
+          openLibrary: (path) => handleOpenExtensions(path, workspace.id),
+          openSettings: (path) => handleOpenSettings(path, workspace.id),
+        });
+      },
+      onOpenLibraryDetail: (detailId: string) => handleOpenExtensions(encodeURIComponent(detailId), workspace.id),
+      onOpenConnect: () => handleOpenExtensions("", workspace.id),
+      listCommands: async (): Promise<SlashCommandOption[]> => {
+        void engineReloadVersion;
+        return (await listCommands(workspaceEngineClient, workspaceRoot || undefined)).filter(isOfferedCommand);
+      },
+      listAgents: async () => {
+        void engineReloadVersion;
+        return unwrap(await workspaceEngineClient.app.agents()).filter(isLibraryAgent);
+      },
+      searchFiles: async (query: string) => {
+        const trimmed = query.trim();
+        if (!trimmed) return [];
+        return unwrap(await workspaceEngineClient.find.files({
+          query: trimmed,
+          dirs: "true",
+          limit: 50,
+          directory: workspaceRoot || undefined,
+        }));
+      },
+      environmentRuntimeKey,
+      onApplyEnvironmentChanges: undefined,
+      onSendDraft: async (draft: ComposerDraft, sessionId: string, onPrepared?: (text?: string) => void, agent?: string | null, origin: TaskTurnOrigin = "composer", onTurnStarted?: (turn: TrackedTaskTurn) => void): Promise<SubmissionResult> => {
+        const targetSessionId = sessionId.trim() || session.sessionId;
+        const generation = getQueuedSendGeneration(targetSessionId);
+        const assertCurrent = () => {
+          assertQueuedSendCurrent(targetSessionId, generation);
+          if (sessionWorkHeld(endpoint.engineUrl, targetSessionId)) throw new Error("This conversation is being archived.");
+        };
+        const text = (draft.resolvedText ?? draft.text).trim();
+        if (!targetSessionId || (!text && draft.attachments.length === 0)) {
+          return { outcome: "cancelled" };
+        }
+        assertCurrent();
+        return reloadCoordinator.withEngineReady(workspace.id, async () => {
+          assertCurrent();
+          await ensurePendingConversationGroup(sessionDraftScope, workspace.id, targetSessionId, assignNewSessionGroup);
+          assertCurrent();
+          const sessionModelSelection = getSessionModelSelection(targetSessionId);
+          const sendModel = sessionModelSelection?.model ?? local.prefs.defaultModel;
+          const sendVariant = sessionModelSelection ? sessionModelSelection.variant : modelVariantValue;
+          const sendAgent = agent === undefined ? getSessionAgentSelection(targetSessionId, newTaskAgent) : agent;
+          assertCurrent();
+          const promptClient = draft.mode === "shell" || draft.command || isEngineV2BaseUrl(endpoint.engineUrl)
+            ? workspaceEngineClient
+            : createClient(endpoint.engineUrl, workspaceRoot || undefined,
+              { token: endpoint.token, mode: "jidai" }, { desktopTransport: "main" });
+          if (unwrap(await promptClient.session.get({ sessionID: targetSessionId })).time.archived) {
+            throw new Error("This session is archived. Restore it before sending.");
+          }
+          assertCurrent();
+          await sendWithRevertRollback({
+            assertCurrent,
+            revertMessageId: draft.revertMessageId,
+            abort: () => withTaskTurnInterruption(endpoint.engineUrl, targetSessionId, "superseded", () =>
+              abortSessionSafe(workspaceEngineClient, targetSessionId, workspaceRoot || undefined, {
+                source: "session.edit_resend.before_revert",
+                initiator: "user",
+                reason: "abort active run before replacing a reverted message",
+              })),
+            revert: async (messageId) => {
+              const reverted = await revertSession(workspaceEngineClient, targetSessionId, messageId);
+              applySessionRevert(endpoint.workspaceId, reverted);
+            },
+            prompt: async () => {
+              assertCurrent();
+              captureOnboardingEvent("onboarding_composer_submitted", { has_attachments: draft.attachments.length > 0 });
+              captureOnboardingEvent("onboarding_model_resolved", {
+                source: sessionModelSelection ? "session" : sendModel ? "app_default" : "none",
+              });
+              const turn = trackTaskTurn({
+                baseUrl: endpoint.engineUrl, sessionId: targetSessionId, draft, model: sendModel,
+                origin: draft.revertMessageId ? "edit_resend" : origin, workspaceType: workspace.workspaceType, textLength: text.length,
+              });
+              onTurnStarted?.(turn);
+              if (draft.mode === "shell") {
+                onPrepared?.();
+                await turn.send(() => shellInSession(workspaceEngineClient, targetSessionId, text, { messageID: draft.messageId }));
+                return;
+              }
+              const command = draft.command;
+              if (command) {
+                onPrepared?.();
+                const result = await turn.send(() => sendSessionCommand(endpoint.engineUrl, workspaceEngineClient, {
+                  sessionID: targetSessionId,
+                  messageID: draft.messageId,
+                  command: command.name,
+                  arguments: command.arguments,
+                }));
+                if (result.error) throw new Error(serializeSDKError(result.error));
+                return;
+              }
+              const parts = await draftToParts(draft, workspaceRoot, targetSessionId, attachmentEndpoint(endpoint));
+              assertCurrent();
+              const system = await buildJidaiSessionSystemContext(endpoint.client, {
+                workspaceId: workspace.id,
+                cacheKey: targetSessionId,
+                runtimeKey: environmentRuntimeKey,
+                desktopTransport: isEngineV2BaseUrl(endpoint.engineUrl) ? undefined : "main",
+              });
+              assertCurrent();
+              onPrepared?.(v2AcknowledgementText(parts));
+              const result = await turn.send(() => sendWithModelUnavailableRetry({
+                request: {
+                  sessionID: targetSessionId,
+                  messageID: draft.messageId,
+                  parts,
+                  model: sendModel ?? undefined,
+                  agent: sendAgent ?? undefined,
+                  ...(sendVariant ? { variant: sendVariant } : {}),
+                  system,
+                },
+                send: (request) => promptClient.session.promptAsync(request),
+                refreshModels: () => ensureProviderListQuery(getReactQueryClient(), {
+                  client: promptClient,
+                  baseUrl: endpoint.engineUrl,
+                  directory: workspaceRoot,
+                  force: true,
+                }),
+                assertCurrent,
+              }));
+              if (result.error) {
+                if (isPromptAdmissionUnknown(result.error)) throw result.error;
+                throw new Error(serializeSDKError(result.error));
+              }
+              if (sendModel && getQueuedSendGeneration(targetSessionId) === generation) {
+                useSessionModelStore.getState().setModel(targetSessionId, sendModel, sendVariant ?? null);
+              }
+            },
+            unrevert: async () => {
+              try {
+                await unrevertSession(workspaceEngineClient, targetSessionId);
+              } finally {
+                applySessionUnrevert(endpoint.workspaceId, targetSessionId);
+              }
+            },
+            onUnrevertError: (error) => console.warn("[edit-resend] rollback failed", error),
+          });
+          return { outcome: "sent" };
+        });
+      },
+      onRevertToMessage: async (messageId: string, sessionId: string) => {
+        const targetSessionId = sessionId.trim() || session.sessionId;
+        try {
+          const reverted = await withTaskTurnInterruption(endpoint.engineUrl, targetSessionId, "superseded", async () => {
+            await abortSessionSafe(workspaceEngineClient, targetSessionId, workspaceRoot || undefined, {
+              source: "session.revert_to_message.before_revert",
+              initiator: "user",
+              reason: "abort active run before reverting transcript",
+            });
+            return revertSession(workspaceEngineClient, targetSessionId, messageId);
+          });
+          applySessionRevert(endpoint.workspaceId, reverted);
+          return true;
+        } catch (error) {
+          console.warn("[revert] failed", error);
+          toast.error(t("session.revert_failed"));
+          return false;
+        }
+      },
+      onRestoreRevertedSession: async (sessionId: string) => {
+        const targetSessionId = sessionId.trim() || session.sessionId;
+        try {
+          await unrevertSession(workspaceEngineClient, targetSessionId);
+          applySessionUnrevert(endpoint.workspaceId, targetSessionId);
+          return true;
+        } catch (error) {
+          console.warn("[unrevert] failed", error);
+          toast.error(t("session.restore_failed"));
+          return false;
+        }
+      },
+      onForkAtMessage: async (messageId: string | null, sessionId: string, isCurrent: () => boolean) => {
+        const targetSessionId = sessionId.trim() || session.sessionId;
+        const navigationOwner = selectedConversationRef.current;
+        const paneOwner = focusedWorkbenchPaneOwner();
+        const forked = await forkSession(workspaceEngineClient, targetSessionId, messageId ?? undefined);
+        if (!isCurrent()
+          || selectedConversationRef.current.navigationGeneration !== navigationOwner.navigationGeneration
+          || selectedConversationRef.current.workspaceId !== navigationOwner.workspaceId
+          || selectedConversationRef.current.sessionId !== navigationOwner.sessionId
+          || selectedConversationRef.current.draftScope !== navigationOwner.draftScope
+          || focusedWorkbenchPaneOwner() !== paneOwner) return;
+        writeLastSessionFor(workspace.id, forked.id);
+        rememberPendingCreatedSession(workspace.id, forked.id);
+        setSessionsByWorkspaceId((current) => ({
+          ...current,
+          [workspace.id]: mergeWorkspaceRouteSession(current[workspace.id] ?? [], forked),
+        }));
+        void reloadWorkspaceSessions(workspace.id);
+        navigateToWorkspaceSession(workspace.id, forked.id);
+        void refreshRouteState();
+      },
+    };
+    return {
+      status: "ready",
+      workspaceId: paneEndpoint.workspaceId,
+      workspaceTitle: paneEndpoint.workspaceTitle,
+      workspaceRoot,
+      workspaceType: paneEndpoint.workspaceType,
+      sandboxBackend: paneEndpoint.workspace.sandboxBackend,
+      runtimeWorkspaceId: endpoint.workspaceId,
+      engineUrl: endpoint.engineUrl,
+      jidaiToken: endpoint.token,
+      client: endpoint.client,
+      environmentClient: client,
+      surface: scopedSurface,
+    };
+  }, [client, endpointForSessionWorkspace, engineReloadVersion, environmentRuntimeKey, errorsByWorkspaceId, handleOpenExtensions, handleOpenSettings, local.prefs.defaultModel, modelVariantValue, navigateToWorkspaceSession, refreshRouteState, reloadWorkspaceSessions, rememberPendingCreatedSession, reloadCoordinator.withEngineReady, newTaskAgent, selectedWorkspaceId, selectedWorkspaceRoot, setSessionsByWorkspaceId, surfaceProps, workspaceConnectionStateById, workspaces]);
+  const cloudContentRevealed = useRef(false);
+  const cloudRoutePending = !selectedWorkspaceError && !routeNotFoundMessage &&
+    (effectiveLoading || !engineApi || !selectedWorkspaceId);
+  useEffect(() => {
+    if (!cloudRoutePending && engineApi && selectedWorkspaceId && !selectedWorkspaceError && !routeNotFoundMessage) {
+      cloudContentRevealed.current = true;
+    }
+  }, [cloudRoutePending, engineApi, selectedWorkspaceId, selectedWorkspaceError, routeNotFoundMessage]);
+  const gatedRouteNotFoundMessage = routeNotFoundMessage;
+
+  const newTaskComposerContext = useMemo<NewTaskComposerContext | null>(() => {
+    const destination = { workspaceId: selectedWorkspaceId, groupId: new URLSearchParams(location.search).get("draftGroup") || undefined };
+    return {
+      client,
+      workspaceId: selectedWorkspaceId || null,
+      destination,
+      draftSessionId: newSessionDraftSlot(destination),
+      draftOwnerKey: newSessionDraftOwnerKey(sessionDraftScope, destination),
+      workspaceOptions: workspaces.map((workspace) => ({
+        id: workspace.id,
+        label: workspace.displayNameResolved,
+      })),
+      onChangeDestination: (source, destination, state) => {
+        moveNewSessionDraft(sessionDraftScope, source, destination, state);
+        if (destination.parent) {
+          const workbench = useWorkbenchStore.getState();
+          const tab = { workspaceId: destination.workspaceId, sessionId: newSessionDraftSlot(destination), title: "Draft", draftDestination: destination };
+          const sourceTab = { workspaceId: source.workspaceId, sessionId: newSessionDraftSlot(source) };
+          workbench.openTab(tab);
+          const sourceIsSideChat = Object.values(workbench.sideChats).flat().some((chat) => isSameWorkbenchSession(chat, sourceTab));
+          if (sourceIsSideChat) useWorkbenchStore.getState().replaceSideChat(sourceTab, tab);
+          else useWorkbenchStore.getState().openSideChatForOwner(destination.parent, tab);
+          useWorkbenchStore.getState().closeTab(sourceTab);
+        } else {
+          openNewSessionDraft(destination, navigate);
+        }
+      },
+      draftScope: sessionDraftScope,
+      selectedModel: newTaskModel ?? { providerID: "", modelID: "" },
+      modelUnavailable: resolveModelAvailability(newTaskModel).status === "unavailable",
+      modelUnavailableMessage,
+      modelPickerOpen: modelPicker.compactOpen,
+      onModelPickerOpenChange: (open: boolean) => {
+        modelPicker.setCompactOpen(open);
+        if (open) {
+          void refreshModels();
+        }
+      },
+      onModelChange: (model: ModelRef, variant?: string | null) => {
+        changeNewTaskModel(model, variant !== undefined ? variant
+          : newTaskModel?.providerID === model.providerID && newTaskModel.modelID === model.modelID ? newTaskVariant : null);
+        featureAnalytics.modelChanged(newTaskModel, model, false);
+        modelPicker.setCompactOpen(false);
+      },
+      modelVariantLabel: newTaskBehavior.label,
+      modelVariant: newTaskBehavior.value,
+      modelBehaviorOptions: newTaskBehavior.options,
+      onModelVariantChange: (value: string | null) => {
+        if (newTaskModel) changeNewTaskModel(newTaskModel, value);
+      },
+      agentLabel: newTaskAgent ? newTaskAgent.charAt(0).toUpperCase() + newTaskAgent.slice(1) : t("session.default_agent"),
+      selectedAgent: newTaskAgent,
+      listAgents,
+      onSelectAgent: setNewTaskAgent,
+      listCommands: listSlashCommands,
+      inlineSuggestions: true,
+      searchFiles: async (query: string) => {
+        const trimmed = query.trim();
+        if (!trimmed || !engineApi) return [];
+        const result = unwrap(
+          await engineApi.find.files({
+            query: trimmed,
+            dirs: "true",
+            limit: 50,
+            directory: selectedWorkspaceRoot || undefined,
+          }),
+        );
+        return result;
+      },
+      onOpenSettingsSection: (section: ComposerSettingsSection) => {
+        openComposerConfigure(section, {
+          openLibrary: handleOpenExtensions,
+          openSettings: handleOpenSettings,
+        });
+      },
+      onOpenLibraryDetail: (detailId: string) => handleOpenExtensions(encodeURIComponent(detailId)),
+    };
+  }, [client, handleOpenExtensions, handleOpenSettings, listAgents, listSlashCommands, local, modelUnavailableMessage, newTaskModel, newTaskVariant, newTaskBehavior.label, newTaskBehavior.value, newTaskBehavior.options, changeNewTaskModel, resolveModelAvailability, modelPicker, engineApi, refreshModels, newTaskAgent, selectedModelUnavailable, selectedWorkspace, selectedWorkspaceEndpoint, selectedWorkspaceId, selectedWorkspaceRoot, sessionProviderAuthStore, setNewTaskAgent, location.search, navigate, workspaces]);
+
+  const handleOpenCreateWorkspace = useCallback(() => {
+    setCreateWorkspaceOpen(true);
+  }, []);
+
+  const handleOpenRenameWorkspace = useCallback((workspaceId: string) => {
+    const workspace = workspaces.find((item) => item.id === workspaceId);
+    if (!workspace) return;
+    setRenameWorkspaceId(workspaceId);
+    setRenameWorkspaceTitle(
+      workspace.displayName?.trim() ||
+        workspace.name?.trim() ||
+        workspace.path?.trim() ||
+        "",
+    );
+  }, [workspaces]);
+
+  const handleSaveRenameWorkspace = useCallback(async () => {
+    if (!renameWorkspaceId) return;
+    const trimmed = renameWorkspaceTitle.trim();
+    if (!trimmed) return;
+    setRenameWorkspaceBusy(true);
+    try {
+      if (!client) {
+        toast.error("Jidai server is unavailable. Reconnect the server before renaming folders.");
+        return;
+      }
+      await client.updateWorkspaceDisplayName(renameWorkspaceId, trimmed);
+      setRenameWorkspaceId(null);
+      setRenameWorkspaceTitle("");
+      await refreshRouteState();
+    } catch (error) {
+      toast.error("Folder rename failed", {
+        description: describeRouteError(error),
+      });
+    } finally {
+      setRenameWorkspaceBusy(false);
+    }
+  }, [client, refreshRouteState, renameWorkspaceId, renameWorkspaceTitle]);
+
+  const handleRevealWorkspace = useCallback(async (workspaceId: string) => {
+    const workspace = workspaces.find((item) => item.id === workspaceId);
+    const path = workspace?.path?.trim();
+    if (!path || !isDesktopRuntime()) return;
+    try {
+      await revealDesktopItemInDir(path);
+    } catch {
+    }
+  }, [workspaces]);
+
+  const handleForgetWorkspace = useCallback(
+    async (workspaceId: string) => {
+      if (typeof window !== "undefined") {
+        const message =
+          t("workspace_list.remove_confirm") ||
+          "Remove this folder from the sidebar?";
+        if (!window.confirm(message)) return;
+      }
+      if (client) {
+        await client.deleteWorkspace(workspaceId).catch(() => undefined);
+      }
+      if (isDesktopRuntime()) {
+        await workspaceForget(workspaceId).catch(() => undefined);
+      }
+      if (selectedWorkspaceId === workspaceId) {
+        setLegacySelectedWorkspaceId("");
+        writeActiveWorkspaceId(null);
+        navigate(legacySessionRoute());
+      }
+      forgetWorkspaceMemory(workspaceId);
+      sessionManagementStore.getState().forgetWorkspace(workspaceId);
+      await refreshRouteState();
+    },
+    [client, navigate, refreshRouteState, selectedWorkspaceId],
+  );
+
+  const applyWorkspaceDefaultToSession = useCallback((sessionId: string, endpoint: ResolvedWorkspaceEndpoint) => {
+    if (getSessionModelSelection(sessionId)) return;
+    const scope = workspaceModelScope({ profileId: modelProfileId, workspaceId: endpoint.workspaceId,
+      engineUrl: endpoint.engineUrl, localRuntime: isDesktopRuntime() });
+    const { model, variant } = newChatDefaultModel({ workspaceDefault: readWorkspaceDefaultModel(scope),
+      appDefault: { model: local.prefs.defaultModel, variant: local.prefs.modelVariant ?? null } });
+    const availableModel = model;
+    if (availableModel?.providerID && availableModel.modelID) useSessionModelStore.getState().setModel(sessionId, availableModel, variant);
+  }, [local.prefs.defaultModel, local.prefs.modelVariant, modelProfileId]);
+
+  const handleCreateTaskInWorkspaceWithOpenMode = useCallback(async (
+    workspaceId: string,
+    openAs: "primary" | "split",
+    source: "new_task" | "new_split" | "agent_chat" = openAs === "split" ? "new_split" : "new_task",
+  ): Promise<string | null> => {
+    const agent = newTaskAgent;
+    const sideChatOwner = openAs === "split" ? useWorkbenchStore.getState().primary : null;
+    if (openAs === "split" && !sideChatOwner) return null;
+    const workspace = workspaces.find((item) => item.id === workspaceId);
+    const endpoint = workspace ? endpointForWorkspace(workspace) : null;
+    const toastId = taskCreateUnavailableToastId(workspaceId);
+    const blocker = taskCreateBlocker({
+      agentChat: source === "agent_chat",
+      hasWorkspace: Boolean(workspace),
+      hasEndpointToken: Boolean(endpoint?.token),
+      refreshingWorkspaces: loading,
+      loadingSessionList: retryingWorkspaceIds.includes(workspaceId),
+    });
+    if (blocker || !workspace || !endpoint) {
+      if (source === "agent_chat" && blocker) {
+        const message = blocker === "loading" ? t("agents.workspace_loading")
+          : blocker === "missing_workspace" ? t("agents.workspace_missing") : t("agents.workspace_disconnected");
+        toast.error(message, { id: toastId });
+      }
+      return null;
+    }
+    const attempts = TASK_CREATE_RETRY_DELAYS_MS.length + 1;
+    try {
+      setErrorsByWorkspaceId((current) => ({ ...current, [workspaceId]: null }));
+      setRouteError(null);
+      const created = await withTransientEngineRetry({
+        load: () => createRouteSessionOnEngine(endpoint, workspace.path?.trim() || undefined, sideChatLinkFor(sideChatOwner, workspaceId)),
+        retryDelaysMs: TASK_CREATE_RETRY_DELAYS_MS,
+        onRetry: (attempt) => {
+          const notice = describeTaskCreateRetry({ developerMode, attempt, attempts });
+          toast.info(notice.title, {
+            id: toastId,
+            description: notice.description,
+            duration: Infinity,
+          });
+        },
+      });
+      const { session, endpoint: sessionEndpoint } = created;
+      if (workspaceId === selectedWorkspaceId) {
+        void refreshModels();
+      }
+      captureAnalyticsEvent("task_created", {
+        source,
+        workspace_type: workspace.workspaceType ?? "unknown",
+      });
+      toast.dismiss(taskCreateUnavailableToastId(workspaceId));
+      toast.dismiss();
+      if (openAs === "primary") {
+        setLegacySelectedWorkspaceId(workspaceId);
+        writeActiveWorkspaceId(workspaceId || null);
+        writeLastSessionFor(workspaceId, session.id);
+      }
+      useComposerStateStore.setState({ pendingFocusSessionId: session.id });
+      rememberPendingCreatedSession(workspaceId, session.id);
+      seedCreatedSessionSnapshot(workspaceId, session);
+      applyWorkspaceDefaultToSession(session.id, sessionEndpoint);
+      useSessionAgentStore.getState().setAgent(session.id, agent);
+      setSessionsByWorkspaceId((current) => {
+        const next = {
+          ...current,
+          [workspaceId]: mergeWorkspaceRouteSession(current[workspaceId] ?? [], session),
+        };
+        sessionsByWorkspaceIdRef.current = next;
+        return next;
+      });
+      void reloadWorkspaceSessions(workspaceId);
+      if (openAs === "primary") {
+        navigateToWorkspaceSession(workspaceId, session.id);
+      } else {
+        const tab = {
+          workspaceId,
+          workspaceTitle: workspace.displayNameResolved.trim() || workspaceId,
+          sessionId: session.id,
+          title: session.title,
+        };
+        const workbench = useWorkbenchStore.getState();
+        if (sideChatOwner) workbench.openSideChatForOwner(sideChatOwner, tab);
+        else workbench.openTab(tab);
+      }
+      return session.id;
+    } catch (error) {
+      let transition = sandboxTransitionNote(error);
+      if (!transition && proxyFailure(error).code === "engine_v2_preview_not_running") {
+        const settings = endpoint.client ? await endpoint.client.getSandboxSettings(endpoint.workspaceId).catch(() => null) : null;
+        transition = sandboxTransitionNote(error, Boolean(settings?.pending || settings?.forceSandbox || settings?.effectiveForceSandbox));
+      }
+      if (transition) {
+        toast.info(transition, { id: toastId });
+        return null;
+      }
+      const message = describeTaskCreateError(error);
+      setRouteError(message);
+      setErrorsByWorkspaceId((current) => ({ ...current, [workspaceId]: message }));
+      const failure = describeTaskCreateFailure(error, attempts);
+      toast.error(failure.title, {
+        id: toastId,
+        description: failure.description,
+        action: {
+          label: "Retry",
+          onClick: () => void handleCreateTaskInWorkspaceWithOpenMode(workspaceId, openAs, source),
+        },
+        ...(failure.kind === "not_responding" && hasServerClient(endpoint)
+          ? {
+              cancel: {
+                label: t("session.engine_reload_action"),
+                onClick: () => {
+                  void reloadEngineWithDesktopFallback(endpoint.client, endpoint.workspaceId)
+                    .then(() => handleCreateTaskInWorkspaceWithOpenMode(workspaceId, openAs, source))
+                    .catch(() => undefined);
+                },
+              },
+            }
+          : {}),
+        duration: Infinity,
+      });
+      if (isTransientStartupError(message)) {
+        setRetryingWorkspaceIds((current) => Array.from(new Set([...current, workspaceId])));
+        if (startupRetryTimerRef.current === null) {
+          startupRetryTimerRef.current = window.setTimeout(() => {
+            startupRetryTimerRef.current = null;
+            void refreshRouteState({ supersede: true });
+          }, 1_000);
+        }
+      }
+      return null;
+    }
+  }, [applyWorkspaceDefaultToSession, developerMode, endpointForWorkspace, loading, navigateToWorkspaceSession, newTaskAgent, refreshModels, refreshRouteState, reloadWorkspaceSessions, rememberPendingCreatedSession, retryingWorkspaceIds, selectedWorkspaceId, sideChatLinkFor, workspaces]);
+
+  const handleCreateTaskInWorkspace = useCallback((workspaceId: string) => {
+    openNewSessionDraft({ workspaceId }, navigate);
+    focusPromptSoon();
+  }, [navigate]);
+
+  const renameSessionTitle = useCallback(async (sessionId: string, nextTitle: string, workspaceId: string) => {
+    const trimmed = nextTitle.trim();
+    if (!trimmed) return;
+    const owner = workspaces.find((workspace) => workspace.id === workspaceId
+      && sessionsByWorkspaceIdRef.current[workspace.id]?.some((session) => session.id === sessionId));
+    const endpoint = owner ? endpointForSessionWorkspace(owner) : null;
+    if (!owner || !endpoint) throw new Error("The session's workspace is no longer connected.");
+    const createEngineClient = isEngineV2BaseUrl(endpoint.engineUrl) ? createClientV2 : createClient;
+    const ownerClient = createEngineClient(endpoint.engineUrl, owner.path, { token: endpoint.token, mode: "jidai" });
+    unwrap(await ownerClient.session.update({ sessionID: sessionId, title: trimmed, directory: owner.path }));
+    await reloadWorkspaceSessions(owner.id);
+  }, [endpointForSessionWorkspace, reloadWorkspaceSessions, workspaces]);
+
+  const createNewChat = useCallback(() => {
+    if (selectedWorkspaceId) handleCreateTaskInWorkspace(selectedWorkspaceId);
+  }, [handleCreateTaskInWorkspace, selectedWorkspaceId]);
+
+  const handleCreateSplitTaskInWorkspace = useCallback(
+    (workspaceId: string, quote?: string) => {
+      const primary = useWorkbenchStore.getState().primary;
+      if (!primary || primary.workspaceId !== workspaceId) return;
+      const groupId = sessionManagementStore.getState().groupsByWorkspace[workspaceId]?.assignments[primary.sessionId];
+      const tab = openSideChatDraft({ workspaceId, groupId, parent: primary }, {
+        reuseDraft: pane => !hasSideChatDraftContent(pane, sessionDraftScope),
+      });
+      if (quote && tab.draftDestination) {
+        const key = newSessionDraftOwnerKey(sessionDraftScope, tab.draftDestination);
+        if (key) setPendingChatSeed(appendQuoteToDraft("", quote), undefined, key);
+      }
+      focusPaneComposerSoon("secondary");
+    },
+    [],
+  );
+
+  const handleStartSideChatWithQuote = useCallback((text: string) => {
+    const workbench = useWorkbenchStore.getState();
+    const parent = workbench.primary;
+    if (!parent) return;
+    handleCreateSplitTaskInWorkspace(parent.workspaceId, text);
+  }, [handleCreateSplitTaskInWorkspace]);
+
+  const sessionTabNavRef = useRef<{
+    options: OpenSessionTab[];
+    workspaceId: string;
+    sessionId: string | null;
+    navigate: (workspaceId: string, sessionId?: string | null) => void;
+  }>({ options: [], workspaceId: "", sessionId: null, navigate: () => {} });
+
+  const goToSessionTabByOffset = useCallback((offset: number) => {
+    const { options, workspaceId, sessionId, navigate } = sessionTabNavRef.current;
+    const scoped = options.filter((option) => option.workspaceId === workspaceId);
+    if (scoped.length === 0) return;
+    const currentIndex = sessionId
+      ? scoped.findIndex((option) => option.sessionId === sessionId)
+      : -1;
+    const nextIndex = currentIndex === -1
+      ? offset > 0 ? 0 : scoped.length - 1
+      : (currentIndex + offset + scoped.length) % scoped.length;
+    const target = scoped[nextIndex];
+    if (!target || target.sessionId === sessionId) return;
+    navigate(target.workspaceId, target.sessionId);
+  }, []);
+
+  const goToNextSessionTab = useCallback(() => goToSessionTabByOffset(1), [goToSessionTabByOffset]);
+  const goToPrevSessionTab = useCallback(() => goToSessionTabByOffset(-1), [goToSessionTabByOffset]);
+
+  const cycleThinkingMode = useCallback((direction: ThinkingModeShortcutDirection = "forward") => {
+    const workbench = useWorkbenchStore.getState();
+    const activeSessionId = workbench.focusedPane === "secondary" && workbench.secondary
+      ? workbench.secondary.sessionId
+      : selectedSessionId;
+    const selection = activeSessionId ? getSessionModelSelection(activeSessionId) : null;
+    const summary = selection
+      ? (() => {
+          const model = providerCatalog?.[selection.model.providerID]?.[selection.model.modelID];
+          return model
+            ? getModelBehaviorSummary(selection.model.providerID, model, selection.variant)
+            : null;
+        })()
+      : null;
+    const options = selection ? (summary?.options ?? []) : newTaskBehavior.options;
+    const current = selection ? (summary?.value ?? selection.variant) : newTaskVariant;
+    if (options.length < 2) return null;
+    const next = direction === "reverse"
+      ? previousModelBehaviorValue(options, current)
+      : nextModelBehaviorValue(options, current);
+
+    if (activeSessionId && selection) {
+      useSessionModelStore.getState().setVariant(activeSessionId, next);
+    } else if (newTaskModel) changeNewTaskModel(newTaskModel, next);
+    return options.find((option) => option.value === next)?.label ?? next;
+  }, [changeNewTaskModel, newTaskModel, newTaskBehavior.options, newTaskVariant, providerCatalog, selectedSessionId]);
+
+  const cycleThinkingModeControlAction = useMemo<JidaiControlAction>(() => ({
+    id: "session.model_variant.cycle",
+    label: "Cycle thinking mode",
+    description: "Advance the focused conversation to its next available thinking or reasoning effort.",
+    sideEffect: "mutation",
+    execute: () => {
+      const label = cycleThinkingMode();
+      return label ? { ok: true, label } : { ok: false, error: "The focused model has fewer than two thinking modes." };
+    },
+  }), [cycleThinkingMode]);
+  useControlAction(cycleThinkingModeControlAction);
+
+  const favoriteModelScope = useRef({ workspaceId: selectedWorkspaceId, sessionId: selectedSessionId });
+  favoriteModelScope.current = { workspaceId: selectedWorkspaceId, sessionId: selectedSessionId };
+  const cycleFavoriteModel = useCallback(() => {
+    const workbench = useWorkbenchStore.getState();
+    const target = captureFavoriteModelTarget(workbench, favoriteModelScope.current);
+    if (!target) return null;
+    const activeSessionId = target.sessionId;
+    const selection = activeSessionId ? getSessionModelSelection(activeSessionId) : null;
+    const catalog = activeSessionId ? useModelPickerCatalogStore.getState().bySession[activeSessionId]?.options : null;
+    const available = catalog ?? (workbench.focusedPane === "secondary" ? [] : modelPicker.actionOptions);
+    const controls = createCommandPaletteModelControls({ options: available,
+      current: selection?.model ?? (activeSessionId ? local.prefs.defaultModel : newTaskModel) ?? undefined,
+      behavior: selection ? selection.variant : activeSessionId ? modelVariantValue : newTaskVariant,
+      favorites: useModelCollectionsStore.getState().favorites,
+      onSelect: (next, variant, option) => {
+        if (disabledProviderIds.includes(option.providerID)) return;
+        if (activeSessionId) useSessionModelStore.getState().setModel(activeSessionId, next, variant);
+        else changeNewTaskModel(next, variant);
+        featureAnalytics.modelChanged(selection?.model ?? (activeSessionId ? local.prefs.defaultModel : newTaskModel), next, Boolean(activeSessionId));
+        useModelCollectionsStore.getState().recordRecent(next);
+      },
+    });
+    return controls.onNextPinnedModel();
+  }, [disabledProviderIds, local.prefs.defaultModel, newTaskModel, newTaskVariant, changeNewTaskModel, modelVariantValue, modelPicker.actionOptions]);
+
+  const cycleFavoriteModelControlAction = useMemo<JidaiControlAction>(() => ({
+    id: "session.favorite_model.cycle",
+    label: "Next pinned model",
+    description: "Switch the focused conversation to its next accessible pinned model.",
+    sideEffect: "mutation",
+    execute: () => {
+      const label = cycleFavoriteModel();
+      return label ? { ok: true, label } : { ok: false, error: "No alternative pinned model is ready." };
+    },
+  }), [cycleFavoriteModel]);
+  useControlAction(cycleFavoriteModelControlAction);
+
+  const applyModelShortcutRef = useRef<(shortcut: Shortcut, chordLabel: string, attempt?: number) => void>(() => {});
+  const applyModelShortcut = useCallback((shortcut: Shortcut, _chordLabel: string, attempt = 0) => {
+    const target = captureFavoriteModelTarget(useWorkbenchStore.getState(), favoriteModelScope.current);
+    if (!target) return;
+    const activeSessionId = target.sessionId;
+    const modelRef = shortcutModelRef(shortcut);
+    const selection = activeSessionId ? getSessionModelSelection(activeSessionId) : null;
+    const option = modelPicker.actionOptions.find((entry) => entry.providerID === modelRef.providerID && entry.modelID === modelRef.modelID) ?? null;
+    const decision = decideModelShortcut({
+      action: shortcut.action,
+      option,
+      availability: resolveModelAvailability(modelRef),
+      current: {
+        model: selection?.model ?? (activeSessionId ? local.prefs.defaultModel : newTaskModel) ?? null,
+        variant: selection ? selection.variant : activeSessionId ? modelVariantValue : newTaskVariant,
+      },
+    });
+
+    if (decision.kind === "pending") {
+      if (attempt < 10) {
+        window.setTimeout(() => applyModelShortcutRef.current(shortcut, _chordLabel, attempt + 1), 500);
+      }
+      return;
+    }
+    if (decision.kind !== "switch" || !option || option.disabled || disabledProviderIds.includes(option.providerID)) return;
+
+    if (activeSessionId) {
+      const sessionModels = useSessionModelStore.getState();
+      sessionModels.setModel(activeSessionId, modelRef, decision.variant);
+      sessionModels.setVariant(activeSessionId, decision.variant);
+    }
+    else changeNewTaskModel(modelRef, decision.variant);
+    featureAnalytics.modelChanged(selection?.model ?? (activeSessionId ? local.prefs.defaultModel : newTaskModel), modelRef, Boolean(activeSessionId));
+    useModelCollectionsStore.getState().recordRecent(modelRef);
+  }, [disabledProviderIds, local.prefs.defaultModel, modelPicker.actionOptions, modelVariantValue, newTaskModel, newTaskVariant, changeNewTaskModel, resolveModelAvailability]);
+  applyModelShortcutRef.current = applyModelShortcut;
+  const runShortcutTargetRef = useRef<(target: ShortcutTarget) => void>(() => {});
+  const runShortcutTarget = useCallback((target: ShortcutTarget) => runShortcutTargetRef.current(target), []);
+  useModelShortcutKeys(applyModelShortcut, runShortcutTarget);
+
+  const toggleFastMode = useCallback(() => {
+    const target = captureFavoriteModelTarget(useWorkbenchStore.getState(), favoriteModelScope.current);
+    if (!target) return null;
+    const activeSessionId = target.sessionId;
+    const selection = activeSessionId ? getSessionModelSelection(activeSessionId) : null;
+    const model = selection?.model ?? (activeSessionId ? local.prefs.defaultModel : newTaskModel) ?? null;
+    if (!model?.providerID || !model.modelID) return null;
+    const providerModel = providerCatalog?.[model.providerID]?.[model.modelID];
+    const options = selection
+      ? (providerModel ? getModelBehaviorSummary(model.providerID, providerModel, selection.variant).options : [])
+      : activeSessionId ? modelBehaviorOptions : newTaskBehavior.options;
+    const current = selection ? selection.variant : activeSessionId ? modelVariantValue : newTaskVariant;
+    const decision = decideFastToggle(options, current);
+    if (decision.kind === "not_offered") return null;
+    if (activeSessionId && selection) useSessionModelStore.getState().setVariant(activeSessionId, decision.next);
+    else if (!activeSessionId) changeNewTaskModel(model, decision.next);
+    else local.setPrefs((previous) => ({ ...previous, modelVariant: decision.next }));
+    return decision.fastOn ? "Fast on" : "Fast off";
+  }, [local, modelBehaviorOptions, modelVariantValue, providerCatalog, newTaskModel, newTaskVariant, newTaskBehavior.options, changeNewTaskModel]);
+
+  const toggleFastModeControlAction = useMemo<JidaiControlAction>(() => ({
+    id: "session.fast_mode.toggle",
+    label: "Toggle Fast",
+    description: "Turn Fast on or off for the focused conversation's model, keeping its reasoning level.",
+    sideEffect: "mutation",
+    execute: () => {
+      const label = toggleFastMode();
+      return label ? { ok: true, label } : { ok: false, error: "The focused model does not offer Fast." };
+    },
+  }), [toggleFastMode]);
+  useControlAction(toggleFastModeControlAction);
+
+  const toggleFocusedSessionArchive = () => currentSessionArchive?.toggle();
+  const {
+    commandPaletteOpen,
+    setCommandPaletteOpen,
+    sessionSearchOpen,
+    setSessionSearchOpen,
+    terminalOpen,
+    setTerminalOpen,
+    sessionNumberShortcuts,
+  } = useShellShortcuts({
+    onCreateNewSession: createNewChat,
+    onNextSessionTab: goToNextSessionTab,
+    onPrevSessionTab: goToPrevSessionTab,
+    onCycleThinkingMode: cycleThinkingMode,
+    onCycleFavoriteModel: cycleFavoriteModel,
+    onToggleFastMode: toggleFastMode,
+    onToggleArchiveSession: toggleFocusedSessionArchive,
+  });
+  runShortcutTargetRef.current = (target) => {
+    if (target.type === "skill") { dispatchAppAction(target); return; }
+    switch (target.actionId) {
+      case "command-palette.toggle": setCommandPaletteOpen((value) => !value); return;
+      case "session.new": createNewChat(); return;
+      case "session-search.open": setSessionSearchOpen((value) => !value); return;
+      case "session.archive.toggle": toggleFocusedSessionArchive(); return;
+      case "terminal.toggle": if (platform.capabilities.terminal) setTerminalOpen((value) => !value); return;
+      case "sidebar.toggle": toggleSidebar(); return;
+      case "settings.computer": handleOpenSettings("/settings/computer"); return;
+      case "app.refresh":
+        refreshJidai({ queryClient: getReactQueryClient(), workspaceIds: workspaces.map((workspace) => workspace.id), reloadWorkspaceSessions });
+        return;
+      default: dispatchAppAction(target);
+    }
+  };
+  const closeCommandPalette = useCallback(() => setCommandPaletteOpen(false), [setCommandPaletteOpen]);
+  const appActionPaletteItems = useAppActionPaletteItems({
+    run: runShortcutTarget,
+    close: closeCommandPalette,
+  });
+  useReactRenderWatchdog("SessionRoute", {
+    selectedSessionId,
+    selectedWorkspaceId,
+    loading,
+    workspaceCount: workspaces.length,
+    sessionGroupCount: Object.keys(sessionsByWorkspaceId).length,
+    commandPaletteOpen,
+    modelPickerOpen: modelPicker.open,
+  });
+
+  const navigateToSessionForControl = useCallback((sessionId: string) => {
+    const owner = Object.entries(sessionsByWorkspaceId).find(([, sessions]) =>
+      (sessions ?? []).some((session) => session?.id === sessionId),
+    )?.[0];
+    navigateToWorkspaceSession(owner || selectedWorkspaceId, sessionId);
+  }, [navigateToWorkspaceSession, selectedWorkspaceId, sessionsByWorkspaceId]);
+
+  const navigateToSessionRootForControl = useCallback(() => {
+    navigateToWorkspaceSession(selectedWorkspaceId);
+  }, [navigateToWorkspaceSession, selectedWorkspaceId]);
+
+  const openModelPickerForControl = useCallback(() => {
+    setModelPickerSessionId(selectedSessionId || null);
+    modelPicker.setOpen(true);
+  }, [selectedSessionId]);
+
+  const { archiveSession, archiveSessionInWorkspace, archiveSessionsInWorkspaces, archiveDialog } = useSessionArchive({
+    workspaces,
+    sessionsByWorkspaceId,
+    endpointForSessionWorkspace,
+    selectedWorkspaceId,
+    selectedSessionId,
+    navigateToWorkspaceSession,
+    reloadWorkspaceSessions,
+    draftScope: sessionDraftScope,
+    previewArchivedChange: previewSessionArchive,
+    onArchivedChange: confirmSessionArchive,
+  });
+  const handleArchiveSession = async (sessionId: string, archived: boolean, workspaceId: string) => {
+    await archiveSessionInWorkspace(workspaceId, sessionId, archived);
+  };
+  archiveSessionRef.current = handleArchiveSession;
+
+  useSessionControlActions({
+    workspaces,
+    sessionsByWorkspaceId,
+    selectedWorkspaceId,
+    selectedWorkspaceRoot,
+    selectedSessionId,
+    canCreateTask,
+    jidaiClient: client,
+    engineApi,
+    sessionStatusById: unrolledSidebarAttention.statusById,
+    endpointForWorkspace,
+    navigateToSession: navigateToSessionForControl,
+    navigateToSessionRoot: navigateToSessionRootForControl,
+    createTaskInWorkspace: (workspaceId) => {
+      const { focusedPane, secondary } = useWorkbenchStore.getState();
+      return handleCreateTaskInWorkspaceWithOpenMode(workspaceId, focusedPane === "secondary" && secondary ? "split" : "primary");
+    },
+    openModelPicker: openModelPickerForControl,
+    refreshRouteState,
+    reloadWorkspaceSessions,
+    archiveSession,
+  });
+
+  const seedUnavailableModelControlAction = useMemo<JidaiControlAction | null>(() => {
+    if (!import.meta.env.DEV) return null;
+    return {
+      id: "eval.model_not_available.seed",
+      label: "Seed an unavailable selected model",
+      description: "Dev-only eval hook that selects a missing model and returns an available model to recover with. scope=default leaves the open conversation's remembered model untouched.",
+      sideEffect: "mutation",
+      disabled: !engineApi,
+      args: [{ name: "scope", type: "string", description: "default | both (default: both)" }],
+      execute: async (args) => {
+        if (!engineApi) return { ok: false, error: "Jidai client is not connected." };
+        const scope = (args && typeof args === "object" && Reflect.get(args, "scope") === "default")
+          ? "default"
+          : "both";
+
+        const providerList = await ensureProviderListQuery(getReactQueryClient(), {
+          client: engineApi,
+          baseUrl: engineUrl,
+          directory: selectedWorkspaceRoot || undefined,
+          force: true,
+        });
+        const filteredProviderList = filterProviderList(providerList, disabledProviderIds);
+        const availableProvider = getConnectedProviderItems(filteredProviderList)
+          .find((provider) => Object.keys(provider.models ?? {}).length > 0);
+        const availableModelId = availableProvider ? Object.keys(availableProvider.models ?? {})[0] : undefined;
+        const availableModel = availableProvider && availableModelId
+          ? availableProvider.models[availableModelId]
+          : undefined;
+
+        if (!availableProvider || !availableModelId || !availableModel) {
+          return { ok: false, error: "No available connected model found for eval recovery." };
+        }
+
+        const unavailableModel = nextEvalUnavailableModel(local.prefs.defaultModel);
+        modelPicker.setQuery("");
+        modelPicker.setRecentProviderIds(new Set());
+        local.setPrefs((previous) => ({
+          ...previous,
+          defaultModel: unavailableModel,
+          modelVariant: null,
+        }));
+        if (scope === "both" && selectedSessionId) {
+          useSessionModelStore.getState().setModel(selectedSessionId, unavailableModel, null);
+        }
+
+        return {
+          scope,
+          unavailableModel,
+          availableModel: {
+            providerID: availableProvider.id,
+            providerName: availableProvider.name || availableProvider.id,
+            modelID: availableModelId,
+            title: availableModel.name || availableModelId,
+          },
+          sessionId: selectedSessionId,
+          workspaceId: selectedWorkspaceId,
+        };
+      },
+    };
+  }, [disabledProviderIds, local, modelPicker.setQuery, modelPicker.setRecentProviderIds, engineUrl, engineApi, selectedSessionId, selectedWorkspaceId, selectedWorkspaceRoot]);
+  useControlAction(seedUnavailableModelControlAction);
+
+  const seedActiveSessionSidebarControlAction = useMemo<JidaiControlAction | null>(() => {
+    if (!import.meta.env.DEV) return null;
+    return {
+      id: "eval.session_sidebar.seed_active",
+      label: "Show the selected session as active",
+      description: "Dev-only eval hook that displays the selected session activity spinner.",
+      sideEffect: "mutation",
+      disabled: !selectedWorkspaceId || !selectedSessionId,
+      execute: () => {
+        if (!selectedWorkspaceId || !selectedSessionId) {
+          return { ok: false, error: "No session is selected." };
+        }
+        useSessionActivityStore.getState().setRunStatus(selectedWorkspaceId, selectedSessionId, "running");
+        return { workspaceId: selectedWorkspaceId, sessionId: selectedSessionId };
+      },
+    };
+  }, [selectedSessionId, selectedWorkspaceId]);
+  useControlAction(seedActiveSessionSidebarControlAction);
+
+  const seedChildPermissionControlAction = useMemo<JidaiControlAction | null>(() => {
+    if (!import.meta.env.DEV) return null;
+    return {
+      id: "eval.child_permission.seed",
+      label: "Seed a child session permission request",
+      description: "Dev-only eval hook that creates a child session blocked on a permission request.",
+      sideEffect: "mutation",
+      disabled: !selectedWorkspaceId || !selectedSessionId,
+      execute: () => {
+        if (!selectedWorkspaceId || !selectedSessionId) {
+          return { ok: false, error: "No session is selected." };
+        }
+        const parent = (sessionsByWorkspaceId[selectedWorkspaceId] ?? []).find(
+          (session) => session.id === selectedSessionId,
+        );
+        if (!parent) return { ok: false, error: "The selected session is unavailable." };
+
+        const childSessionId = `${selectedSessionId}:eval-child`;
+        rememberPendingCreatedSession(selectedWorkspaceId, childSessionId);
+        const request: PendingPermission = {
+          id: `${selectedSessionId}:eval-child-permission`,
+          sessionID: childSessionId,
+          permission: "bash",
+          patterns: ["git status --short --branch"],
+          metadata: {
+            command: "git status --short --branch",
+            description: "Inspect the delegated task workspace",
+          },
+          always: [],
+          receivedAt: Number.MAX_SAFE_INTEGER,
+          protocol: "legacy",
+          evaluation: true,
+        };
+        setSessionsByWorkspaceId((current) => ({
+          ...current,
+          [selectedWorkspaceId]: [
+            ...(current[selectedWorkspaceId] ?? []).filter((session) => session.id !== childSessionId),
+            {
+              ...parent,
+              id: childSessionId,
+              title: "Investigate the deployment failure",
+              parentID: selectedSessionId,
+              time: { ...parent.time, created: Date.now(), updated: Date.now() },
+            },
+          ],
+        }));
+        const runtimeWorkspaceId = selectedWorkspaceEndpoint?.workspaceId ?? selectedWorkspaceId;
+        getReactQueryClient().setQueryData<PendingPermission[]>(
+          permissionKey(runtimeWorkspaceId, childSessionId),
+          [request],
+        );
+        useSessionActivityStore.getState().setWaitingRequest(
+          runtimeWorkspaceId,
+          childSessionId,
+          "permission",
+          request.id,
+          true,
+        );
+        return { childSessionId };
+      },
+    };
+  }, [rememberPendingCreatedSession, selectedSessionId, selectedWorkspaceEndpoint?.workspaceId, selectedWorkspaceId, sessionsByWorkspaceId, setSessionsByWorkspaceId]);
+  useControlAction(seedChildPermissionControlAction);
+
+  const commandPaletteControlAction = useMemo<JidaiControlAction>(() => ({
+    id: "command_palette.open",
+    label: "Open the command palette",
+    description: "Open the in-app command palette so the next choice is visible.",
+    effects: { data: "none", ui: "dialog", external: false },
+    sideEffect: "none",
+    execute: () => setCommandPaletteOpen(true),
+  }), []);
+  useControlAction(commandPaletteControlAction);
+
+  const addProviderControlAction = useMemo<JidaiControlAction>(() => ({
+    id: "settings.provider.add",
+    label: "Add a model provider",
+    description: "Open the provider connection modal, optionally pre-filtered to a specific provider.",
+    sideEffect: "mutation",
+    requiresArgs: false,
+    args: [
+      { name: "providerId", type: "string" as const, required: false, description: "Provider id to pre-select, e.g. 'anthropic', 'openai', 'google'." },
+    ],
+    execute: async (rawArgs: unknown) => {
+      const providerId = typeof rawArgs === "object" && rawArgs !== null
+        ? (rawArgs as Record<string, unknown>).providerId
+        : undefined;
+      const preferred = typeof providerId === "string" ? providerId.trim() : undefined;
+      await sessionProviderAuthStore.openProviderAuthModal(
+        preferred ? { preferredProviderId: preferred } : undefined,
+      );
+      return { ok: true, opened: "provider_auth_modal", preferredProviderId: preferred ?? null };
+    },
+  }), [sessionProviderAuthStore]);
+  useControlAction(addProviderControlAction);
+
+  const providerReturnQuery = new URLSearchParams(location.search);
+  providerReturnQuery.set("addProvider", "team");
+  const handleOpenProviderAuth = useCallback(() => {
+    void sessionProviderAuthStore.openProviderAuthModal({ returnFocusTarget: "composer" }).catch(() => {
+      handleOpenSettings("/settings/ai");
+    });
+  }, [handleOpenSettings, sessionProviderAuthStore]);
+
+  useEffect(() => {
+    window.addEventListener(openProviderAuthEvent, handleOpenProviderAuth);
+    return () => window.removeEventListener(openProviderAuthEvent, handleOpenProviderAuth);
+  }, [handleOpenProviderAuth]);
+
+  const showProviderModels = (providerId: string) => {
+    modelPicker.setRecentProviderIds(new Set([providerId]));
+    modelPicker.setQuery("");
+    modelPicker.setOpen(true);
+  };
+
+  const paletteSessionOptions = useMemo(
+    () => buildCommandPaletteSessions(workspaces, sessionsByWorkspaceId, selectedWorkspaceId),
+    [sessionsByWorkspaceId, selectedWorkspaceId, workspaces],
+  );
+
+  const paletteTargetSessionId = useWorkbenchStore((state) => commandPaletteModelTarget(state, selectedSessionId));
+  const paletteSessionModelSelection = useSessionModelStore((state) => paletteTargetSessionId ? state.bySessionId[paletteTargetSessionId] ?? null : null);
+  const paletteModelCatalog = useModelPickerCatalogStore((state) => paletteTargetSessionId ? state.bySession[paletteTargetSessionId]?.options : undefined);
+  const paletteSelectedModel = paletteSessionModelSelection?.model
+    ?? (paletteTargetSessionId ? local.prefs.defaultModel : newTaskModel)
+    ?? undefined;
+  const paletteSelectedModelBehavior = paletteSessionModelSelection
+    ? (() => {
+        const selected = paletteSessionModelSelection.model;
+        const model = providerCatalog?.[selected.providerID]?.[selected.modelID];
+        return model
+          ? getModelBehaviorSummary(
+              paletteSessionModelSelection.model.providerID,
+              model,
+              paletteSessionModelSelection.variant,
+            ).value
+          : paletteSessionModelSelection.variant;
+      })()
+    : paletteTargetSessionId ? modelVariantValue : newTaskVariant;
+
+  const applySessionRouteModelSelection = useCallback((
+    next: ModelRef,
+    targetSessionId: string | null,
+    behavior?: { value: string | null },
+  ) => {
+    const explicitBehavior = behavior !== undefined;
+    const previous = targetSessionId ? getSessionModelSelection(targetSessionId)?.model ?? local.prefs.defaultModel : newTaskModel;
+    useModelCollectionsStore.getState().recordRecent(next);
+    if (targetSessionId) {
+      const sessionStore = useSessionModelStore.getState();
+      sessionStore.setModel(targetSessionId, next, explicitBehavior ? behavior.value : undefined);
+      if (explicitBehavior) sessionStore.setVariant(targetSessionId, behavior.value);
+    }
+    if (!targetSessionId) changeNewTaskModel(next, explicitBehavior ? behavior.value
+      : newTaskModel?.providerID === next.providerID && newTaskModel.modelID === next.modelID ? newTaskVariant : null);
+    featureAnalytics.modelChanged(previous, next, Boolean(targetSessionId));
+    focusPromptSoon();
+  }, [changeNewTaskModel, local.prefs.defaultModel, newTaskModel, newTaskVariant]);
+
+  sessionTabNavRef.current = {
+    options: sessionTabNavRef.current.options,
+    workspaceId: selectedWorkspaceId,
+    sessionId: selectedSessionId,
+    navigate: navigateToWorkspaceSession,
+  };
+
+  const paletteSessionGroups = useMemo<SessionGroupOption[]>(
+    () => selectedWorkspaceGroupState?.groups ?? [],
+    [selectedWorkspaceGroupState?.groups],
+  );
+
+  const currentSessionForGroupMove = useMemo(() => {
+    if (!selectedWorkspaceId || !selectedSessionId) return null;
+    return paletteSessionOptions.find(
+      (session) => session.workspaceId === selectedWorkspaceId && session.sessionId === selectedSessionId,
+    ) ?? null;
+  }, [paletteSessionOptions, selectedSessionId, selectedWorkspaceId]);
+
+  const paletteSessionTarget = currentSessionForGroupMove;
+  const paletteActionGroups = sessionManagementStore(state => state.groupsByWorkspace[selectedWorkspaceId]);
+  const currentSessionActionPaletteItems = useMemo<PaletteItem[]>(() => {
+    if (!paletteSessionTarget) return [];
+    const target = paletteSessionTarget;
+    const session = sessionsByWorkspaceId[target.workspaceId]?.find(item => item.id === target.sessionId);
+    const isArchived = (session?.time?.archived ?? 0) > 0;
+    const actions = buildSessionMenuActions({
+      isPinned: sessionManagementStore.getState().pinnedIds.includes(target.sessionId),
+      isArchived,
+      groups: [], assignedGroupId: null,
+      onTogglePin: () => {
+        sessionManagementStore.getState().togglePin(target.sessionId);
+      },
+      onAssignGroup: () => {},
+      onRename: engineApi ? () => requestSessionDialog({ action: "rename", target }) : undefined,
+      onDelete: client ? () => requestSessionDialog({ action: "delete", target }) : undefined,
+      onArchive: engineApi ? async () => {
+        await archiveSessionInWorkspace(target.workspaceId, target.sessionId, !isArchived);
+      } : undefined,
+    });
+    return sessionMenuActionsToPalette(actions, target.title, () => {
+      setCommandPaletteOpen(false);
+    });
+  }, [archiveSessionInWorkspace, client, engineApi, paletteSessionTarget, sessionsByWorkspaceId]);
+
+  const paletteSecondarySession = useWorkbenchStore((state) => state.secondary);
+
+  const paletteDraftDestination = useWorkbenchStore((state) => (
+    state.focusedPane === "secondary" && state.secondary?.draftDestination ? state.secondary.draftDestination : null
+  ));
+  const paletteDraftGroupMove = useMemo(() => {
+    if (!selectedWorkspaceId) return null;
+    const draftGroup = new URLSearchParams(location.search).get("draftGroup") || undefined;
+    const destination = paletteDraftDestination
+      ?? (selectedSessionId ? null : { workspaceId: selectedWorkspaceId, groupId: draftGroup });
+    if (!destination || destination.workspaceId !== selectedWorkspaceId) return null;
+    const draftOwnerKey = newSessionDraftOwnerKey(sessionDraftScope, destination);
+    return draftOwnerKey ? { draftOwnerKey, groupId: destination.groupId ?? null } : null;
+  }, [location.search, paletteDraftDestination, selectedSessionId, selectedWorkspaceId]);
+
+  const currentSessionGroupId = paletteDraftGroupMove
+    ? paletteDraftGroupMove.groupId
+    : paletteSessionTarget ? paletteActionGroups?.assignments[paletteSessionTarget.sessionId] ?? null : null;
+
+  const handleMoveCurrentSessionToGroup = useCallback((groupId: string | null) => {
+    if (paletteDraftGroupMove) {
+      window.dispatchEvent(new CustomEvent(MOVE_NEW_TASK_DRAFT_EVENT, { detail: { draftOwnerKey: paletteDraftGroupMove.draftOwnerKey, groupId } }));
+      focusPromptSoon();
+      return;
+    }
+    if (!paletteSessionTarget) return;
+    assignSessionToGroup(paletteSessionTarget.workspaceId, paletteSessionTarget.sessionId, groupId);
+  }, [assignSessionToGroup, paletteDraftGroupMove, paletteSessionTarget]);
+
+  const currentSessionMenuActions = useMemo(() => {
+    if (!selectedSessionId || !selectedWorkspaceId || !currentSessionForGroupMove) return undefined;
+    const target = { workspaceId: selectedWorkspaceId, sessionId: selectedSessionId, title: currentSessionForGroupMove.title };
+    return buildSessionMenuActions({
+      isPinned: currentSessionPinned,
+      isArchived: currentSessionArchived,
+      groups: paletteSessionGroups,
+      assignedGroupId: selectedWorkspaceGroupState?.assignments[selectedSessionId] ?? null,
+      onAssignGroup: (groupId) => {
+        assignSessionToGroup(target.workspaceId, target.sessionId, groupId);
+      },
+      onCreateGroup: () => requestSessionDialog({ action: "create-group", workspaceId: target.workspaceId }),
+      onTogglePin: () => {
+        sessionManagementStore.getState().togglePin(target.sessionId);
+      },
+      onRename: engineApi ? () => requestSessionDialog({ action: "rename", target }) : undefined,
+      onArchive: currentSessionArchive?.toggle,
+      onDelete: client ? () => requestSessionDialog({ action: "delete", target }) : undefined,
+    });
+  }, [assignSessionToGroup, client, currentSessionArchive, currentSessionArchived, currentSessionForGroupMove, currentSessionPinned, engineApi, paletteSessionGroups, selectedSessionId, selectedWorkspaceGroupState?.assignments, selectedWorkspaceId]);
+
+  const sessionSearchPaletteItem = useMemo<PaletteItem>(() => ({
+    id: "session-search.open",
+    title: "Search conversations",
+    detail: "Find a conversation by title in any folder",
+    meta: "Cmd/Ctrl+Shift+F",
+    searchText: "search find sessions titles history",
+    action: () => {
+      setCommandPaletteOpen(false);
+      setSessionSearchOpen(true);
+    },
+  }), []);
+
+  const paletteFindId = selectedSessionId;
+  const sessionFindPaletteItem = useMemo<PaletteItem | null>(() => {
+    if (!paletteFindId) return null;
+    return {
+      id: "session-find.open",
+      title: t("session_management.find_in_conversation"),
+      detail: "Search within the current conversation",
+      meta: "Cmd/Ctrl+F",
+      searchText: "find search current conversation session messages transcript",
+      action: () => {
+        setCommandPaletteOpen(false);
+        useSessionFindStore.getState().openFind({ sessionId: paletteFindId });
+      },
+    };
+  }, [paletteFindId]);
+
+  const terminalPaletteItems = useMemo<PaletteItem[]>(() => platform.capabilities.terminal ? [
+    {
+      id: "terminal.toggle",
+      title: terminalOpen ? "Hide terminal" : "Show terminal",
+      detail: "Toggle the integrated terminal panel for this folder",
+      meta: "Cmd/Ctrl+J",
+      searchText: "terminal shell command line console show hide toggle",
+      action: () => {
+        setCommandPaletteOpen(false);
+        setTerminalOpen((value) => !value);
+      },
+    },
+  ] : [], [platform.capabilities.terminal, terminalOpen]);
+
+  const developerModePaletteItem = useMemo<PaletteItem>(() => ({
+    id: "developer-mode.toggle",
+    title: developerMode ? t("settings.disable_developer_mode") : t("settings.enable_developer_mode"),
+    detail: t("settings.developer_mode_desc"),
+    meta: developerMode ? "On" : "Off",
+    searchText: "developer dev mode debug diagnostics toggle enable disable",
+    action: () => {
+      setCommandPaletteOpen(false);
+      setDeveloperMode((current) => {
+        const next = !current;
+        try { window.localStorage.setItem("jidai.developerMode", next ? "1" : "0"); } catch {}
+        return next;
+      });
+    },
+  }), [developerMode]);
+
+  const buildCommandDiagnosticsBundle = useCallback(() => buildDiagnosticsBundleJson({
+    anyActiveRuns: activeReloadBlockingSessions.length > 0,
+    canReloadWorkspace: reloadCoordinator.canReloadWorkspaceEngine,
+    clientConnected: canCreateTask,
+    developerMode,
+    hostInfo: jidaiServerHostInfoState,
+    jidaiServerStatus: client ? "connected" : "disconnected",
+    jidaiServerUrl: baseUrl,
+    runtimeWorkspaceId: selectedWorkspaceEndpoint?.workspaceId ?? null,
+  }), [
+    activeReloadBlockingSessions.length,
+    baseUrl,
+    canCreateTask,
+    client,
+    developerMode,
+    jidaiServerHostInfoState,
+    reloadCoordinator.canReloadWorkspaceEngine,
+    selectedWorkspaceEndpoint?.workspaceId,
+  ]);
+
+  const diagnosticsCopyPaletteItem = useMemo<PaletteItem>(() => ({
+    id: "diagnostics.copy",
+    title: t("session.cmd_diagnostics_copy_title"),
+    detail: t("session.cmd_diagnostics_copy_detail"),
+    searchText: "logs share diagnostics debug support bundle troubleshoot copy report issue",
+    action: async () => {
+      setCommandPaletteOpen(false);
+      try {
+        const json = await buildCommandDiagnosticsBundle();
+        await navigator.clipboard.writeText(json);
+        toast.success(t("session.diagnostics_copied"));
+      } catch (error) {
+        toast.error(t("session.diagnostics_failed"), { description: describeRouteError(error) });
+      }
+    },
+  }), [buildCommandDiagnosticsBundle]);
+
+  const diagnosticsExportPaletteItem = useMemo<PaletteItem>(() => ({
+    id: "diagnostics.export",
+    title: t("session.cmd_diagnostics_export_title"),
+    detail: t("session.cmd_diagnostics_export_detail"),
+    searchText: "logs export diagnostics debug support bundle save file json download",
+    action: async () => {
+      setCommandPaletteOpen(false);
+      try {
+        const json = await buildCommandDiagnosticsBundle();
+        const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+        downloadTextAsFile(`jidai-diagnostics-${timestamp}.json`, json, "application/json");
+        toast.success(t("session.diagnostics_exported"));
+      } catch (error) {
+        toast.error(t("session.diagnostics_failed"), { description: describeRouteError(error) });
+      }
+    },
+  }), [buildCommandDiagnosticsBundle]);
+
+  const nextSessionTabPaletteItem = useMemo<PaletteItem>(() => ({
+    id: "session-tab.next",
+    title: "Next conversation tab",
+    detail: "Switch to the next conversation in this folder",
+    meta: "Cmd/Ctrl+T",
+    searchText: "next session tab switch forward",
+    action: () => {
+      setCommandPaletteOpen(false);
+      goToNextSessionTab();
+    },
+  }), [goToNextSessionTab]);
+
+  const prevSessionTabPaletteItem = useMemo<PaletteItem>(() => ({
+    id: "session-tab.previous",
+    title: "Previous conversation tab",
+    detail: "Switch to the previous conversation in this folder",
+    meta: "Cmd/Ctrl+Shift+T",
+    searchText: "previous session tab switch back",
+    action: () => {
+      setCommandPaletteOpen(false);
+      goToPrevSessionTab();
+    },
+  }), [goToPrevSessionTab]);
+
+  const reloadConfigPaletteItem = useMemo<PaletteItem>(() => ({
+    id: "reload-engine-config",
+    title: t("session.cmd_reload_config_title"),
+    detail: t("session.cmd_reload_config_detail"),
+    meta: reloadCoordinator.canReloadWorkspaceEngine
+      ? t("config.reload_engine")
+      : t("system.reload_unavailable"),
+    searchText: "reload engine config providers models mcp jsonc refresh re-read engine restart",
+    action: () => {
+      setCommandPaletteOpen(false);
+      if (!reloadCoordinator.canReloadWorkspaceEngine) return;
+      void reloadCoordinator.reloadWorkspaceEngine();
+    },
+  }), [reloadCoordinator.canReloadWorkspaceEngine, reloadCoordinator.reloadWorkspaceEngine]);
+
+  const handleReorderWorkspaces = useCallback((workspaceIds: string[]) => {
+    const activeWorkspaceIds = new Set(workspacesRef.current.map((workspace) => workspace.id));
+    const nextOrderIds: string[] = [];
+    const nextOrderIdSet = new Set<string>();
+
+    for (const id of workspaceIds) {
+      if (!activeWorkspaceIds.has(id) || nextOrderIdSet.has(id)) continue;
+      nextOrderIds.push(id);
+      nextOrderIdSet.add(id);
+    }
+
+    for (const workspace of workspacesRef.current) {
+      if (nextOrderIdSet.has(workspace.id)) continue;
+      nextOrderIds.push(workspace.id);
+      nextOrderIdSet.add(workspace.id);
+    }
+
+    workspaceOrderIdsRef.current = nextOrderIds;
+    setWorkspaceOrderIds(nextOrderIds);
+    writeWorkspaceOrderIds(nextOrderIds);
+    setWorkspaces((current) => orderRouteWorkspaces(current, nextOrderIds));
+  }, []);
+
+  const publishCreatedConversation = useCallback((pending: PendingConversation, { session, endpoint }: Awaited<ReturnType<typeof createRouteSessionOnEngine>>, agent: string | null, workspaceTitle?: string) => {
+    const workspaceId = pending.destination.workspaceId;
+    seedCreatedSessionSnapshot(endpoint.workspaceId, session);
+    useSessionAgentStore.getState().setAgent(session.id, agent);
+    if (workspaceId === selectedWorkspaceId) void refreshModels();
+    claimComposerSessionDraftScope(session.id, sessionDraftScopeKey(pending.scope, endpoint.workspaceId, session.id));
+    markComposerAutoSend(session.id, pendingConversationAutoSendPayload(pending, endpoint, session.id));
+    useComposerStateStore.setState({ pendingFocusSessionId: session.id });
+    rememberPendingCreatedSession(workspaceId, session.id);
+    applyWorkspaceDefaultToSession(session.id, endpoint);
+    const next = { ...sessionsByWorkspaceIdRef.current, [workspaceId]: mergeWorkspaceRouteSession(sessionsByWorkspaceIdRef.current[workspaceId] ?? [], session) };
+    sessionsByWorkspaceIdRef.current = next;
+    setSessionsByWorkspaceId(next);
+    void reloadWorkspaceSessions(workspaceId);
+    publishPendingSideChat(pending, session, workspaceTitle);
+  }, [applyWorkspaceDefaultToSession, refreshModels, reloadWorkspaceSessions, rememberPendingCreatedSession, selectedWorkspaceId, sessionsByWorkspaceIdRef, setSessionsByWorkspaceId]);
+
+  type PreparedChatWorkspace = { workspaceId: string; title: string; path: string; endpoint: ResolvedWorkspaceEndpoint };
+  const handleCreateWorkspace = useCallback(async (
+    preset: WorkspacePreset,
+    folder: string | null,
+    options?: CreateWorkspaceOptions & { },
+    onPrepared?: (workspace: PreparedChatWorkspace) => void,
+  ) => {
+    if (!folder) return;
+    const agent = newTaskAgent;
+    const projectLabel = options?.projectLabel?.trim() ?? "";
+    captureOnboardingEvent("onboarding_workspace_started", { choice: onPrepared ? "default_chat" : "folder" });
+    setCreateWorkspaceBusy(true);
+    setCreateWorkspaceError(null);
+    try {
+      const workspaceName = folderNameFromPath(folder);
+      let list: WorkspaceList | null = null;
+      let createdOnServer = false;
+      if (client) {
+        list = await client
+          .createLocalWorkspace({ folderPath: folder, name: workspaceName, preset })
+          .then((serverList) => {
+            createdOnServer = true;
+            return serverList;
+          })
+          .catch(() => null);
+      }
+      if (!list) {
+        throw new Error("Jidai server is unavailable. Start or reconnect the server before creating a workspace.");
+      }
+      const createdId = resolveWorkspaceListSelectedId(list) || list.workspaces[list.workspaces.length - 1]?.id || "";
+      let targetWorkspaceId = createdId;
+      let targetWorkspace = list.workspaces.find((workspace: WorkspaceInfo) => workspace.id === createdId) ?? null;
+      if (createdId) {
+        await workspaceSetSelected(createdId).catch(() => undefined);
+        await workspaceSetRuntimeActive(createdId).catch(() => undefined);
+      }
+      let sessionBaseUrl = baseUrl;
+      let sessionToken = token;
+      if (targetWorkspace && isDesktopRuntime()) {
+        await ensureDesktopLocalJidaiConnection({
+          route: "session",
+          workspace: targetWorkspace,
+          allWorkspaces: list.workspaces,
+        }).catch(() => undefined);
+        const fresh = await resolveJidaiConnection().catch(() => null);
+        if (fresh?.normalizedBaseUrl && fresh.resolvedToken) {
+          sessionBaseUrl = fresh.normalizedBaseUrl;
+          sessionToken = fresh.resolvedToken;
+        }
+      }
+      setCreateWorkspaceOpen(false);
+      local.setPrefs((prev) => ({ ...prev, hasCompletedOnboarding: true }));
+      await refreshRouteState();
+      if (onPrepared) {
+        const endpoint = targetWorkspace ? resolveWorkspaceEndpoint(targetWorkspace, { baseUrl: sessionBaseUrl, token: sessionToken }) : null;
+        if (!targetWorkspaceId || !endpoint) throw new Error("Created workspace is unavailable. Reconnect and retry.");
+        captureAnalyticsEvent("workspace_created", { workspace_type: "local" });
+        onPrepared({ workspaceId: targetWorkspaceId, title: workspaceName, path: targetWorkspace?.path?.trim() || folder, endpoint });
+        return;
+      }
+      if (targetWorkspaceId) {
+        const workspacePath = targetWorkspace?.path?.trim() || folder;
+        const firstTaskPrompt = options?.firstTaskPrompt?.trim() ?? "";
+        const firstTaskAttachments = options?.firstTaskAttachments ?? [];
+        const session = createdOnServer && sessionBaseUrl && sessionToken && (firstTaskPrompt || firstTaskAttachments.length > 0)
+          ? await createClient(
+              `${(buildJidaiWorkspaceBaseUrl(sessionBaseUrl, targetWorkspaceId) ?? sessionBaseUrl).replace(/\/+$/, "")}/engine1`,
+              workspacePath || undefined,
+              { token: sessionToken, mode: "jidai" },
+            ).session.create({ directory: workspacePath || undefined })
+              .then((result) => unwrap(result))
+          : null;
+        setLegacySelectedWorkspaceId(targetWorkspaceId);
+        writeActiveWorkspaceId(targetWorkspaceId);
+        if (projectLabel) {
+          writeWorkspaceProjectDimension(targetWorkspaceId, {
+            label: projectLabel,
+          });
+        }
+        captureAnalyticsEvent("workspace_created", { workspace_type: "local" });
+        if (session?.id) {
+          useSessionAgentStore.getState().setAgent(session.id, agent);
+          captureAnalyticsEvent("task_created", { source: "workspace_created", workspace_type: "local" });
+          if (firstTaskPrompt || firstTaskAttachments.length) {
+            saveSessionDraft(sessionDraftScope, targetWorkspaceId, session.id, { text: firstTaskPrompt.replace(/\[attachment [^\]]+\]/g, "").trim(), mode: "prompt" });
+            claimComposerSessionDraftScope(
+              session.id,
+              sessionDraftScopeKey(sessionDraftScope, targetWorkspaceId, session.id),
+            );
+            useComposerStateStore.getState().setDraft(session.id, firstTaskPrompt);
+            if (firstTaskAttachments.length) {
+              useComposerStateStore.getState().setAttachments(session.id, firstTaskAttachments);
+            }
+            markComposerAutoSend(session.id);
+          }
+          writeLastSessionFor(targetWorkspaceId, session.id);
+          rememberPendingCreatedSession(targetWorkspaceId, session.id);
+          setSessionsByWorkspaceId((current) => {
+            const next = {
+              ...current,
+              [targetWorkspaceId]: mergeWorkspaceRouteSession(current[targetWorkspaceId] ?? [], session),
+            };
+            sessionsByWorkspaceIdRef.current = next;
+            return next;
+          });
+          void reloadWorkspaceSessions(targetWorkspaceId);
+        }
+        navigateToWorkspaceSession(targetWorkspaceId, session?.id ?? null, { replace: true });
+        if (session?.id) focusPromptSoon();
+      }
+    } catch (error) {
+      captureOnboardingEvent("onboarding_workspace_failed", { reason: "workspace_setup_failed" });
+      setCreateWorkspaceError(describeWorkspaceCreateError(error));
+      if (onPrepared || options?.firstTaskPrompt || options?.firstTaskAttachments?.length) throw error;
+    } finally {
+      setCreateWorkspaceBusy(false);
+    }
+  }, [baseUrl, client, local, navigateToWorkspaceSession, newTaskAgent, refreshRouteState, reloadWorkspaceSessions, rememberPendingCreatedSession, token]);
+
+  const handleChatFirstTask = useCallback(async (prompt: string, attachments?: ComposerAttachment[], handoff?: NewTaskComposerHandoff) => {
+    const pending = beginPendingConversation({ scope: sessionDraftScope, destination: { workspaceId: "" },
+      submitted: handoff?.submitted ?? { draft: prompt, attachments: attachments ?? [], mentions: {}, pasteParts: [], revertMessageId: null } });
+    handoff?.consume?.();
+    openPending(pending.id, `/session?pendingConversation=${pending.id}`);
+    let prepared: PreparedChatWorkspace | undefined;
+    void createPendingConversation(pending.id, async () => {
+      if (!prepared) {
+        const available = workspacesRef.current.find((workspace) => workspace.id === selectedConversationRef.current.workspaceId) ?? workspacesRef.current[0];
+        const endpoint = available ? endpointForWorkspace(available) : null;
+        if (available && endpoint) prepared = { workspaceId: available.id, title: available.displayNameResolved, path: available.path?.trim() || "", endpoint };
+      }
+      if (!prepared) {
+        if (!isDesktopRuntime()) {
+          handleOpenCreateWorkspace();
+          throw new Error("Choose a workspace before retrying this message.");
+        }
+        const home = await getDesktopHomeDir().catch(() => "");
+        const folder = home ? await joinDesktopPath(home, "Jidai Chat").catch(() => "") : "";
+        if (!folder) throw new Error("Choose a workspace before retrying this message.");
+        await handleCreateWorkspace("starter", folder, undefined, (workspace) => { prepared = workspace; });
+      }
+      if (!prepared) throw new Error("Workspace is unavailable. Reconnect and retry.");
+      bindPendingConversationWorkspace(pending.id, prepared.workspaceId);
+      const refreshed = workspacesRef.current.find((workspace) => workspace.id === prepared?.workspaceId);
+      return createRouteSessionOnEngine((refreshed && endpointForWorkspace(refreshed)) || prepared.endpoint, prepared.path || undefined);
+    }, (created) => {
+      const current = usePendingConversationStore.getState().conversations[pending.id];
+      if (current) publishCreatedConversation(current, created, newTaskAgent, prepared?.title);
+    });
+  }, [endpointForWorkspace, handleCreateWorkspace, handleOpenCreateWorkspace, openPending, newTaskAgent, publishCreatedConversation, workspacesRef]);
+
+  const createWorkspaceControlAction = useMemo<JidaiControlAction>(() => ({
+    id: "workspace.create",
+    label: "Create a local workspace",
+    description: "Create a workspace at the given folder path without showing the file picker dialog, optionally labeling its project for analytics.",
+    sideEffect: "mutation",
+    requiresArgs: true,
+    args: [
+      { name: "path", type: "string", required: true, description: "Absolute folder path for the new workspace." },
+      { name: "projectLabel", type: "string", required: false, description: "Optional project name used to group the workspace's sessions in analytics." },
+    ],
+    execute: async (args) => {
+      const parsed = args as { path?: string; projectLabel?: string } | undefined;
+      const folder = parsed?.path?.trim();
+      if (!folder) return { ok: false, error: "path is required" };
+      const trimmedLabel = parsed?.projectLabel?.trim() ?? "";
+      await handleCreateWorkspace("starter", folder, trimmedLabel ? { projectLabel: trimmedLabel } : undefined);
+      return { path: folder };
+    },
+  }), [handleCreateWorkspace]);
+  useControlAction(createWorkspaceControlAction);
+
+  const reloadWorkspaceSessionsControlAction = useMemo<JidaiControlAction>(() => ({
+    id: "workspace.reload_sessions",
+    label: "Reload a workspace's sessions",
+    description: "Refetch the session list of one workspace so sessions created outside this window appear in the sidebar.",
+    sideEffect: "mutation",
+    requiresArgs: true,
+    args: [
+      { name: "workspaceId", type: "string", required: true, description: "Workspace id whose session list should be refetched." },
+    ],
+    execute: async (args) => {
+      const candidate = typeof args === "object" && args !== null && "workspaceId" in args ? args.workspaceId : undefined;
+      const workspaceId = typeof candidate === "string" ? candidate.trim() : "";
+      if (!workspaceId) return { ok: false, error: "workspaceId is required" };
+      if (!workspaces.some((workspace) => workspace.id === workspaceId)) {
+        return { ok: false, error: `No workspace matched ${workspaceId}` };
+      }
+      await reloadWorkspaceSessions(workspaceId);
+      return { workspaceId };
+    },
+  }), [reloadWorkspaceSessions, workspaces]);
+  useControlAction(reloadWorkspaceSessionsControlAction);
+
+  const startupComposerRef = useStartupComposer(
+    isElectronRuntime() &&
+    !startupSessionPending && !selectedSessionId && !routeSessionId &&
+    Boolean(selectedWorkspaceId && selectedWorkspaceRoot) &&
+    selectedWorkspace?.workspaceType === "local",
+  );
+
+  return (
+    <WorkspaceProvider
+      client={engineApi}
+      engineUrl={engineUrl}
+      jidaiServerClient={selectedWorkspaceEndpoint?.client ?? null}
+      workspaceId={selectedWorkspaceEndpoint?.workspaceId ?? ""}
+      selectedWorkspaceRoot={selectedWorkspaceRoot}
+    >
+    <>
+    <DisabledProvidersContext.Provider value={disabledProviderIds}>
+    {engineApi && selectedWorkspaceEndpoint && engineUrl && selectedWorkspaceServerToken ? (
+      <ReactSessionRuntime
+        workspaceId={selectedWorkspaceEndpoint.workspaceId}
+        sessionId={selectedSessionId}
+        activeSessionIds={activeSelectedWorkspaceSessionIds}
+        engineUrl={engineUrl}
+        jidaiToken={selectedWorkspaceServerToken}
+        onSessionCreated={handleRuntimeSessionCreated}
+        onSessionUpdated={handleRuntimeSessionUpdated}
+        onSessionDeleted={handleRuntimeSessionDeleted}
+      />
+    ) : null}
+    {selectedWorkspaceId && engineUrl && isEngineV2BaseUrl(engineUrl) ? (
+      <SessionReportBridge
+        sessions={sessionsByWorkspaceId[selectedWorkspaceId] ?? NO_ROUTE_SESSIONS}
+        statuses={sessionActivityByWorkspaceId[selectedWorkspaceId]}
+        engine={{ baseUrl: engineUrl, directory: selectedWorkspaceRoot || undefined, token: selectedWorkspaceServerToken || undefined }}
+      />
+    ) : null}
+
+    <SessionPage
+      startupComposerRef={startupComposerRef}
+      currentSessionArchive={currentSessionArchive}
+      currentSessionMenuActions={currentSessionMenuActions}
+      sessionReferenceInventories={sessionReferenceInventories}
+      createWorkspaceSessionMetadataCallbacks={createWorkspaceSessionMetadataCallbacks}
+      isSessionReferenceCurrent={isSessionReferenceCurrent}
+      sessionNumberShortcuts={sessionNumberShortcuts}
+      selectedSessionId={selectedSessionId}
+      selectedWorkspaceId={selectedWorkspaceId}
+      selectedWorkspaceDisplay={selectedWorkspace ? {
+        id: selectedWorkspace.id,
+        name: selectedWorkspace.name ?? undefined,
+        displayName: selectedWorkspace.displayNameResolved,
+        workspaceType: selectedWorkspace.workspaceType,
+        sandboxBackend: selectedWorkspace.sandboxBackend,
+      } : { workspaceType: "local" }}
+      selectedWorkspaceRoot={selectedWorkspaceRoot}
+      selectedWorkspaceError={selectedWorkspaceError}
+      runtimeWorkspaceId={selectedWorkspaceEndpoint?.workspaceId || null}
+      engineUrl={engineUrl}
+      workspaces={workspaces}
+      clientConnected={canCreateTask}
+      jidaiServerClient={selectedWorkspaceEndpoint?.client ?? client}
+      environmentClient={client}
+      jidaiServerToken={selectedWorkspaceServerToken}
+      developerMode={developerMode}
+      headerStatus={
+        canCreateTask || (activeComposerTargetsSession && !selectedWorkspaceError && activeComposerAvailability.status === "available")
+          ? t("status.connected")
+          : (modelUnavailableMessage ?? t("session.loading_detail"))
+      }
+      busyHint={activityRouteActive ? null : effectiveLoading ? t("session.loading_detail") : null}
+      startupPhase={effectiveLoading ? "nativeInit" : "ready"}
+      providerConnectedIds={providerConnectedIds}
+      hasUsableModel={hasUsableModel}
+      providers={providers}
+      mcpConnectedCount={mcpConnectedCount}
+      onOpenSettings={() => handleOpenSettings("/settings/general")}
+      onOpenExtensions={() => handleOpenExtensions()}
+      onOpenProviderAuth={handleOpenProviderAuth}
+      onChatFirstTask={handleChatFirstTask}
+      chatFirstBusy={createWorkspaceBusy}
+      newTaskComposer={newTaskComposerContext}
+      providerAuthModal={sessionProviderAuthSnapshot.providerAuthModalOpen ? {
+        open: true,
+        onOpenLocalModels: () => handleOpenSettings("/settings/ollama"),
+        loading: false,
+        submitting: sessionProviderAuthSnapshot.providerAuthBusy,
+        error: sessionProviderAuthSnapshot.providerAuthError,
+        preferredProviderId: sessionProviderAuthSnapshot.providerAuthPreferredProviderId,
+        providers: sessionProviderAuthSnapshot.providerAuthProviders,
+        connectedProviderIds: providerConnectedIds,
+        authMethods: sessionProviderAuthSnapshot.providerAuthMethods,
+        claudeAgent: sessionProviderAuthSnapshot.claudeAgent,
+        onConnectClaudeAgent: sessionProviderAuthStore.connectClaudeAgent,
+        onSignInClaudeAgent: sessionProviderAuthStore.signInClaudeAgent,
+        onCancelClaudeAgentSignIn: sessionProviderAuthStore.cancelClaudeAgentSignIn,
+        onCheckClaudeAgentInstalled: sessionProviderAuthStore.checkClaudeAgentInstalled,
+        onSelect: sessionProviderAuthStore.startProviderAuth,
+        onSubmitApiKey: async (providerId, apiKey, answer) => {
+          const result = await sessionProviderAuthStore.submitProviderApiKey(providerId, apiKey, answer);
+          showProviderModels(providerId);
+          return result;
+        },
+        onSubmitOAuth: sessionProviderAuthStore.completeProviderAuthOAuth,
+        onRefreshProviders: sessionProviderAuthStore.refreshProviders,
+        onClose: () => {
+          sessionProviderAuthStore.closeProviderAuthModal();
+        },
+      } : null}
+      settingsSlot={
+        <SettingsSurface
+          embedded
+          initialPath="extensions"
+          workspaceId={selectedWorkspaceId}
+          onClose={() => {
+            try {
+              window.dispatchEvent(new CustomEvent("jidai-close-right-pane"));
+            } catch {
+            }
+          }}
+        />
+      }
+      primaryTitle={activityRouteActive ? t("activity.title") : undefined}
+      primarySurface={activityRouteActive || extensionsMainOpen ? "flat" : undefined}
+      primarySlotIsConversation={!activityRouteActive && Boolean(pendingConversation)}
+      onStartSideChatWithQuote={handleStartSideChatWithQuote}
+      primarySlot={activityRouteActive ? <ActivityPage /> : pendingConversation ? <PendingConversationView conversation={pendingConversation} composer={newTaskComposerContext} /> : undefined}
+      terminalOpen={terminalOpen}
+      onTerminalOpenChange={setTerminalOpen}
+      onSessionTabsChange={(tabs) => {
+        sessionTabNavRef.current = { ...sessionTabNavRef.current, options: tabs };
+      }}
+      runtimeSessionStatusById={runtimeRunAttention.statusById}
+      sidebar={{
+        workspaceSessionGroups,
+        selectedWorkspaceId,
+        selectedSessionId,
+        sessionStatusById: sidebarSessionStatusById,
+        sessionAttentionLabelById: sidebarSessionAttention.labelById,
+        sessionAttentionSourceById: sidebarSessionAttention.sourceById,
+        sessionAttentionKindById: sidebarSessionAttention.kindById,
+        workspaceConnectionStateById,
+        newTaskDisabled: !canCreateTask,
+        sidebarHydratedFromCache: Object.values(sessionsByWorkspaceId).some((list) => list.length > 0),
+        startupPhase: effectiveLoading ? "nativeInit" : "ready",
+        dashboardLabel: artifactsLabel,
+        onSelectWorkspace: async (workspaceId) => {
+          if (workspaceId === selectedWorkspaceId) return true;
+          setLegacySelectedWorkspaceId(workspaceId);
+          writeActiveWorkspaceId(workspaceId || null);
+          const remembered = readLastSessionFor(workspaceId);
+          if (remembered && remembered !== selectedSessionId) {
+            const known = sessionsByWorkspaceId[workspaceId];
+            if (known?.some((session) => session?.id === remembered && !session.time.archived)) {
+              navigateToWorkspaceSession(workspaceId, remembered);
+            } else {
+              navigateToWorkspaceSession(workspaceId);
+            }
+          } else {
+            navigateToWorkspaceSession(workspaceId);
+          }
+          return true;
+        },
+        onOpenSession: (workspaceId, sessionId) => {
+          setLegacySelectedWorkspaceId(workspaceId);
+          writeActiveWorkspaceId(workspaceId || null);
+          writeLastSessionFor(workspaceId, sessionId);
+          navigateToWorkspaceSession(workspaceId, sessionId);
+        },
+        onPrefetchSession: handlePrefetchSession,
+        onCreateTaskInWorkspace: (workspaceId, groupId) => {
+          openNewSessionDraft({ workspaceId, groupId }, navigate);
+          focusPromptSoon();
+        },
+        onCreateSplitTaskInWorkspace: handleCreateSplitTaskInWorkspace,
+        onCreateTaskWithPrompt: async (
+          workspaceId,
+          prompt,
+          attachments,
+          handoff?: NewTaskComposerHandoff,
+        ) => {
+          const destination = handoff?.destination ?? { workspaceId };
+          workspaceId = destination.workspaceId;
+          const agent = newTaskAgent;
+          const pending = beginPendingConversation({
+            scope: sessionDraftScope, destination,
+            submitted: handoff?.submitted ?? { draft: prompt, attachments: attachments ?? [], mentions: {}, pasteParts: [], revertMessageId: null },
+          });
+          handoff?.consume?.();
+          if (destination.parent) {
+            const workbench = useWorkbenchStore.getState();
+            const tab = { workspaceId, sessionId: newSessionDraftSlot(destination), title: prompt.trim() || "New conversation", draftDestination: destination, pendingConversationId: pending.id };
+            workbench.openSideChatForOwner(destination.parent, tab);
+          } else {
+            const query = new URLSearchParams({ pendingConversation: pending.id });
+            if (destination.groupId) query.set("draftGroup", destination.groupId);
+            openPending(pending.id, `${workspaceSessionRoute(workspaceId)}?${query}`);
+          }
+          const workspace = workspaces.find((item) => item.id === workspaceId);
+          void createPendingConversation(pending.id, async () => {
+            const currentWorkspace = workspacesRef.current.find((item) => item.id === workspaceId) ?? workspace;
+            if (!currentWorkspace) throw new Error("Workspace is unavailable. Try again.");
+            const workspaceEndpoint = endpointForWorkspace(currentWorkspace);
+            if (!workspaceEndpoint?.token) throw new Error("Workspace is disconnected. Reconnect and try again.");
+            const link = sideChatLinkFor(destination.parent, workspaceId);
+            return createRouteSessionOnEngine(workspaceEndpoint, currentWorkspace.path?.trim() || undefined, link);
+          }, (created) => {
+            const current = usePendingConversationStore.getState().conversations[pending.id];
+            if (current) publishCreatedConversation(current, created, agent, workspace?.displayNameResolved);
+          });
+        },
+        onOpenRenameWorkspace: handleOpenRenameWorkspace,
+        onRevealWorkspace: (id) => void handleRevealWorkspace(id),
+        onRetryWorkspace: (workspaceId) => reloadWorkspaceSessions(workspaceId),
+        onForgetWorkspace: (id) => void handleForgetWorkspace(id),
+        onOpenCreateWorkspace: handleOpenCreateWorkspace,
+        onOpenSessionSearch: () => setSessionSearchOpen(true),
+        onReorderWorkspaces: handleReorderWorkspaces,
+      }}
+      surface={surfaceProps}
+      resolvePaneRuntime={resolvePaneRuntime}
+      history={{
+        canUndo: false,
+        canRedo: false,
+        busyAction: null,
+        onUndo: () => {},
+        onRedo: () => {},
+      }}
+      todos={todos}
+      sessionLoadingById={(sessionId) => effectiveLoading && Boolean(sessionId && sessionId === selectedSessionId)}
+      activePermission={activePermission}
+      activePermissionSourceTitle={activePermissionSourceTitle}
+      permissionReplyBusy={permissionReplyBusy}
+      respondPermission={respondPermission}
+      activeQuestion={activeQuestion}
+      questionReplyBusy={questionReplyBusy}
+      respondQuestion={respondQuestion}
+      safeStringify={safeStringify}
+      onRenameSession={engineApi ? renameSessionTitle : undefined}
+      onDeleteSession={
+        client && selectedWorkspaceId
+          ? async (sessionId, workspaceId) => {
+              const owner = workspaces.find((workspace) => workspace.id === workspaceId
+                && sessionsByWorkspaceId[workspace.id]?.some((session) => session.id === sessionId));
+              const endpoint = owner ? endpointForWorkspace(owner) : null;
+              if (!owner || !endpoint) throw new Error("The session's workspace is no longer connected.");
+              await deleteRouteSession(endpoint, sessionId);
+              if (selectedWorkspaceId === workspaceId && selectedSessionId === sessionId) {
+                navigateToWorkspaceSession(workspaceId);
+              }
+              await reloadWorkspaceSessions(workspaceId);
+            }
+          : undefined
+      }
+      onArchiveSession={engineApi ? handleArchiveSession : undefined}
+      onArchiveSessions={engineApi ? async (sessions, archived) => { await archiveSessionsInWorkspaces(sessions, archived); } : undefined}
+      notFoundMessage={activityRouteActive ? null : gatedRouteNotFoundMessage}
+      mainContentTakeover={
+        activityRouteActive ? null : extensionsMainOpen ? (
+          <SettingsSurface
+            standaloneExtensions
+            libraryHeaderActionsTarget={libraryHeaderActionsTarget}
+            workspaceId={selectedWorkspaceId || undefined}
+          />
+        ) : null
+      }
+      mainContentTitle={extensionsMainOpen ? t("settings.tab_extensions") : undefined}
+      mainContentHeaderActionsRef={extensionsMainOpen ? setLibraryHeaderActionsTarget : undefined}
+      extensionsActive={extensionsMainOpen}
+      onAccessibleTargetsChange={setPaletteAccessibleTargets}
+    />
+    <CreateWorkspaceModal
+      open={createWorkspaceOpen}
+      onClose={() => {
+        setCreateWorkspaceOpen(false);
+        setCreateWorkspaceError(null);
+      }}
+      onConfirm={handleCreateWorkspace}
+      onPickFolder={async () => singlePickedDirectory(await pickDirectory({ title: t("onboarding.authorize_folder") }))}
+      submitting={createWorkspaceBusy}
+      localError={createWorkspaceError}
+      localDisabled={!platform.capabilities.nativeFilePicker}
+      localDisabledReason={
+        platform.capabilities.nativeFilePicker
+          ? undefined
+          : t("app.local_disabled_reason")
+      }
+    />
+    <RenameWorkspaceModal
+      open={renameWorkspaceId !== null}
+      title={renameWorkspaceTitle}
+      busy={renameWorkspaceBusy}
+      canSave={!renameWorkspaceBusy && renameWorkspaceTitle.trim().length > 0}
+      onClose={() => {
+        if (renameWorkspaceBusy) return;
+        setRenameWorkspaceId(null);
+        setRenameWorkspaceTitle("");
+      }}
+      onSave={() => void handleSaveRenameWorkspace()}
+      onTitleChange={setRenameWorkspaceTitle}
+    />
+    <CommandPalette
+      engineClient={client}
+      open={commandPaletteOpen}
+      onClose={() => setCommandPaletteOpen(false)}
+      developerMode={developerMode}
+      onCreateNewSession={createNewChat}
+      onCreateNewSplitSession={() => {
+        if (selectedWorkspaceId) {
+          void handleCreateSplitTaskInWorkspace(selectedWorkspaceId);
+        }
+      }}
+      onOpenSession={(workspaceId, sessionId) => navigateToWorkspaceSession(workspaceId, sessionId)}
+      currentSession={selectedSessionId ? { workspaceId: selectedWorkspaceId, sessionId: selectedSessionId } : null}
+      secondarySession={paletteSecondarySession}
+      onCloseSplitSession={paletteSecondarySession ? () => {
+        useWorkbenchStore.getState().setSplit(null);
+      } : undefined}
+      onOpenSessionInSplit={(workspaceId, sessionId) => {
+        const option = paletteSessionOptions.find((candidate) => (
+          candidate.workspaceId === workspaceId && candidate.sessionId === sessionId
+        ));
+        const tab = {
+          workspaceId,
+          sessionId,
+          title: option?.title,
+          workspaceTitle: option?.workspaceTitle ?? workspaceId,
+        };
+        const workbench = useWorkbenchStore.getState();
+        if (workbench.primary) workbench.openSideChatForOwner(workbench.primary, tab);
+      }}
+      onOpenSettings={(route) => handleOpenSettings(route ?? "/settings/general")}
+      onOpenExtensions={(section) => handleOpenExtensions(section)}
+      onToggleSidebar={toggleSidebar}
+      onOpenAutomations={() => navigate(automationsRoute())}
+      onOpenDashboard={() => navigate(dashboardRoute())}
+      dashboardLabel={artifactsLabel}
+      onCreateWorkspace={handleOpenCreateWorkspace}
+      modelOptions={commandPaletteModelOptions(paletteModelCatalog, modelPicker.actionOptions)}
+      selectedModel={paletteSelectedModel}
+      selectedModelBehavior={paletteSelectedModelBehavior}
+      onSelectModel={(next, behavior) => {
+        applySessionRouteModelSelection(next, paletteTargetSessionId || null, behavior === undefined ? undefined : { value: behavior });
+      }}
+      accessibleTargets={paletteAccessibleTargets}
+      onOpenAccessibleTarget={(target) => {
+        try {
+          window.dispatchEvent(new CustomEvent("jidai-open-accessible-target", { detail: target }));
+        } catch {
+        }
+      }}
+      onHideAccessibleTarget={(target) => {
+        try {
+          window.dispatchEvent(new CustomEvent("jidai-hide-accessible-target", { detail: target }));
+        } catch {
+        }
+      }}
+      sessions={paletteSessionOptions}
+      sessionGroups={paletteActionGroups?.groups ?? []}
+      currentSessionForGroupMove={paletteDraftGroupMove ? { title: "this new task" } : paletteSessionTarget}
+      currentSessionGroupId={currentSessionGroupId}
+      onMoveCurrentSessionToGroup={handleMoveCurrentSessionToGroup}
+      onCreateGroup={selectedWorkspaceId ? () => requestSessionDialog({ action: "create-group", workspaceId: selectedWorkspaceId }) : undefined}
+      extraItems={[...currentSessionActionPaletteItems, ...appActionPaletteItems, ...(sessionFindPaletteItem ? [sessionFindPaletteItem] : []), sessionSearchPaletteItem, ...terminalPaletteItems, developerModePaletteItem, diagnosticsCopyPaletteItem, diagnosticsExportPaletteItem, nextSessionTabPaletteItem, prevSessionTabPaletteItem, reloadConfigPaletteItem]}
+      listAgents={listAgents}
+      selectedAgent={selectedAgent}
+      onSelectAgent={setSelectedAgent}
+    />
+    {archiveDialog}
+    <SessionSearchDialog
+      open={sessionSearchOpen}
+      onClose={() => setSessionSearchOpen(false)}
+      sessions={paletteSessionOptions}
+      onOpenSession={(workspaceId, sessionId) => navigateToWorkspaceSession(workspaceId, sessionId)}
+    />
+    <ModelPickerModal
+      open={modelPicker.open}
+      options={modelPicker.options}
+      knownOptions={modelPicker.knownOptions}
+
+      query={modelPicker.query}
+      setQuery={modelPicker.setQuery}
+      subtitle={
+        resolveModelAvailability(
+          modelPickerSelection?.model
+            ?? (modelPickerSessionId ? local.prefs.defaultModel : newTaskModel)
+            ?? null,
+        ).status === "unavailable"
+          ? MODEL_PICKER_UNAVAILABLE_SUBTITLE
+          : undefined
+      }
+      currentBehaviorValue={modelPickerSelection
+        ? modelPickerSelection.variant
+        : modelPickerSessionId ? modelVariantValue : newTaskVariant}
+      current={
+        modelPickerSelection?.model
+          ?? (modelPickerSessionId ? local.prefs.defaultModel : newTaskModel)
+          ?? ({ providerID: "", modelID: "" } satisfies ModelRef)
+      }
+      onSelect={(next: ModelRef) => {
+        applySessionRouteModelSelection(next, modelPickerSessionId);
+        setModelPickerSessionId(null);
+        modelPicker.setOpen(false);
+      }}
+      disabledProviders={disabledProviderIds}
+      onBehaviorChange={(model, value) => {
+        if (modelPickerSessionId) {
+          const store = useSessionModelStore.getState();
+          store.setModel(modelPickerSessionId, model, value);
+          store.setVariant(modelPickerSessionId, value);
+        } else changeNewTaskModel(model, value);
+      }}
+      onToggleProvider={async (providerId, enable) => {
+        if (!engineApi) return;
+        try {
+          const current = await readManagedDisabledProviders({
+            engineApi,
+            jidaiClient: disabledProvidersEndpointClient,
+            workspaceId: disabledProvidersWorkspaceId,
+            workspaceType: disabledProvidersWorkspaceType,
+          });
+          const next = enable
+            ? current.filter((id: string) => id !== providerId)
+            : [...current, providerId];
+          const result = await updateManagedDisabledProviders({
+            engineApi,
+            jidaiClient: disabledProvidersEndpointClient,
+            workspaceId: disabledProvidersWorkspaceId,
+            workspaceType: disabledProvidersWorkspaceType,
+            disabledProviders: next,
+            markReloadRequired: () => {
+              reloadCoordinator.markReloadRequired("config", {
+                type: "config",
+                name: "runtime-engine-config.json",
+                action: "updated",
+              });
+            },
+          });
+          setDisabledProviderIds(result.disabledProviders);
+        } catch {}
+      }}
+      onOpenSettings={() => {
+        modelPicker.setOpen(false);
+        handleOpenSettings("/settings/general");
+      }}
+      onClose={() => { modelPicker.setOpen(false); modelPicker.setRecentProviderIds(new Set()); setModelPickerSessionId(null); }}
+      catalogState={modelPicker.catalogState}
+      onOpenProviderSettings={openProviderSettings}
+    />
+    </DisabledProvidersContext.Provider>
+    </>
+    </WorkspaceProvider>
+  );
+}

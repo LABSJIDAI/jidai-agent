@@ -1,0 +1,10 @@
+extends: ./electron-builder.base.yml
+appId: com.openjidai.agent
+productName: jidai-agent
+# Nothing is published from here, and the app looks for no updates until there is a place of ours to look.
+publish: null
+linux:
+  executableName: jidai-agent
+artifactName: jidai-agent-${os}-${arch}-${version}.${ext}
+directories:
+  output: ../../build/desktop

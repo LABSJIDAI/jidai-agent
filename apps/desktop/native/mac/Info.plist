@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.openjidai.agent.mac</string>
+  <key>CFBundleName</key>
+  <string>jidai-agent</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Jidai reads your calendar when you ask about it, and adds what you agree to.</string>
+</dict>
+</plist>

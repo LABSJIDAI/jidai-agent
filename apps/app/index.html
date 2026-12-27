@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <!-- The window speaks with this computer only. What an answer, a preview or a page inside it would fetch from elsewhere stays unfetched. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; media-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; connect-src 'self' blob: data: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; frame-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; worker-src 'self' blob:; object-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; base-uri 'self'; form-action 'none'" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f4f6f5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#090c0f" media="(prefers-color-scheme: dark)" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="jidai-agent" />
+    <title>jidai-agent</title>
+
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+    <link rel="icon" type="image/svg+xml" href="/jidai-mark.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem("jidai.react.settings.theme-mode") || "system";
+          var prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var resolved = mode === "dark" || (mode === "system" && prefersDark) ? "dark" : "light";
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.style.colorScheme = resolved;
+        } catch (e) {
+          document.documentElement.dataset.theme = "light";
+          document.documentElement.style.colorScheme = "light";
+        }
+      })();
+    </script>
+    <style>
+      html { background: #f4f6f5; color: #171e22; --start: #b26a00; }
+      html[data-theme="dark"] { background: #090c0f; color: #edf1f3; --start: #ffc766; }
+      .start-foot { color: var(--start); }
+      .start-foot g { animation: start-toe 1.25s linear infinite; }
+      .start-foot g:nth-of-type(2) { animation-delay: .12s; } .start-foot g:nth-of-type(3) { animation-delay: .24s; } .start-foot g:nth-of-type(4) { animation-delay: .36s; } .start-foot g:nth-of-type(5) { animation-delay: .48s; }
+      @keyframes start-toe { 0%, 70%, 100% { opacity: .28; } 20% { opacity: 1; } }
+      @media (prefers-reduced-motion: reduce) { .start-foot g { animation: none; } }
+    </style>
+  </head>
+  <body class="bg-dls-surface text-dls-text mac:bg-transparent">
+    <div id="root">
+      <!-- Visible even when the entry bundle cannot load. React replaces this on mount. -->
+      <div style="min-height: 100dvh; display: flex; align-items: center; justify-content: center; font: 15px system-ui; text-align: center; padding: 24px; box-sizing: border-box">
+        <div role="status" aria-label="Starting Jidai">
+          <svg viewBox="-34 -39 68 57" width="52" height="44" fill="currentColor" aria-hidden="true" class="start-foot"><circle r="7.2"/><g><circle cx="-17.09" cy="1.8" r="8.08"/><circle cx="-29.78" cy="4.96" r="3.1"/></g><g><circle cx="-12.49" cy="-13.39" r="9.21"/><circle cx="-23.37" cy="-23.19" r="3.53"/></g><g><circle cx="2.64" cy="-18.79" r="9.87"/><circle cx="5.07" cy="-34.14" r="3.78"/></g><g><circle cx="16.18" cy="-9.34" r="9.59"/><circle cx="30.03" cy="-15.51" r="3.67"/></g><g><circle cx="15.7" cy="6.99" r="8.08"/><circle cx="26.67" cy="14.11" r="3.1"/></g></svg>
+          <div id="startup-recovery" hidden>
+            <p>Jidai is taking longer than usual to start.</p>
+            <button type="button" onclick="window.location.reload()" style="font: inherit; padding: 8px 16px; cursor: pointer">Reload</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script>
+      setTimeout(function () {
+        var recovery = document.getElementById("startup-recovery");
+        if (recovery) recovery.hidden = false;
+      }, 45000);
+    </script>
+    <script type="module" src="/src/index.react.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,95 @@
+/* Our colours and type. Everything here goes over the tokens the app is drawn with, so that nothing else has to know it.
+   The window is a day: what was stands above, what comes stands below, and now is a blue band with a lamp on it. */
+@font-face { font-family: "Hanken Grotesk"; font-weight: 400; src: url("/fonts/HankenGrotesk-Regular.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Hanken Grotesk"; font-weight: 500; src: url("/fonts/HankenGrotesk-Medium.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Hanken Grotesk"; font-weight: 600 700; src: url("/fonts/HankenGrotesk-SemiBold.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "DM Mono"; font-weight: 400; src: url("/fonts/DMMono-Regular.woff2") format("woff2"); font-display: swap; }
+
+:root:root {
+  --paper-1: #f4f6fb; --paper-2: #eaeef7; --paper-3: #e0e5f2; --paper-4: #d6dcec; --paper-5: #cbd3e6; --paper-6: #bec7de; --paper-7: #a9b4d1; --paper-8: #8793b8; --paper-9: #67739b; --paper-10: #55608a; --paper-11: #414b72; --paper-12: #101735;
+  --now: #2747b8; --now-soft: #d3dcff; --sun: #ffc23c; --on-sun: #101735; --field: #ffffff;
+  --lamp: #2747b8; --hot: #c23f00;
+  --link: #2747b8; --raised: #ffffff; --float: 0 18px 48px rgb(16 23 53 / .16), 0 2px 8px rgb(16 23 53 / .08);
+  --blue-9: #2f57d6; --blue-10: #274bbd; --blue-11: #2648b0; --blue-12: #142c86;
+  --dls-accent: #101735; --dls-accent-rgb: 16 23 53;
+  --primary: #2747b8; --primary-foreground: #ffffff;
+  --sidebar-primary: #2747b8; --sidebar-primary-foreground: #ffffff;
+  --ring: #2747b8; --sidebar-ring: #2747b8;
+  --radius: 0.6rem;
+}
+[data-theme="dark"][data-theme="dark"] {
+  --paper-1: #0c1130; --paper-2: #12183b; --paper-3: #1a2148; --paper-4: #232b55; --paper-5: #2c3563; --paper-6: #374172; --paper-7: #4a5589; --paper-8: #6572a3; --paper-9: #7f8bb9; --paper-10: #98a2cc; --paper-11: #b5bee0; --paper-12: #eef1ff;
+  --now: #2f50c4; --field: #0c1130;
+  --lamp: #ffc23c; --hot: #ff8a4a;
+  --link: #ffc766; --raised: #141a40; --float: 0 22px 60px rgb(2 4 20 / .6), 0 2px 10px rgb(2 4 20 / .4);
+  --blue-9: #3459c4; --blue-10: #4a70de; --blue-11: #8fabfa; --blue-12: #dce6ff;
+  --dls-accent: #ffc23c; --dls-accent-hover: #ffd070; --dls-accent-fg: #101735; --dls-accent-rgb: 255 194 60;
+  --primary: #ffc23c; --primary-foreground: #101735;
+  --sidebar-primary: #ffc23c; --sidebar-primary-foreground: #101735;
+  --ring: #ffc23c; --sidebar-ring: #ffc23c;
+}
+/* Three grounds: the paper of the day, the band that is now, and the field on it that one writes into. */
+:root:root, [data-theme="dark"][data-theme="dark"], [data-now] [data-field] { --slate-1: var(--paper-1); --slate-2: var(--paper-2); --slate-3: var(--paper-3); --slate-4: var(--paper-4); --slate-5: var(--paper-5); --slate-6: var(--paper-6); --slate-7: var(--paper-7); --slate-8: var(--paper-8); --slate-9: var(--paper-9); --slate-10: var(--paper-10); --slate-11: var(--paper-11); --slate-12: var(--paper-12); }
+[data-now] {
+  --slate-1: var(--now); --slate-2: color-mix(in srgb, #fff 6%, var(--now)); --slate-3: color-mix(in srgb, #fff 11%, var(--now)); --slate-4: color-mix(in srgb, #fff 16%, var(--now));
+  --slate-5: color-mix(in srgb, #fff 22%, var(--now)); --slate-6: color-mix(in srgb, #fff 28%, var(--now)); --slate-7: color-mix(in srgb, #fff 38%, var(--now)); --slate-8: color-mix(in srgb, #fff 55%, var(--now));
+  --slate-9: color-mix(in srgb, #fff 72%, var(--now)); --slate-10: var(--now-soft); --slate-11: var(--now-soft); --slate-12: #ffffff;
+  --hot: var(--sun); --lamp: var(--sun); --dls-accent: var(--sun); --dls-accent-fg: var(--on-sun); --dls-accent-rgb: 255 194 60; --link: #ffe0a0; --ring: var(--sun); --raised: color-mix(in srgb, #fff 9%, var(--now));
+  --primary: var(--sun); --primary-foreground: var(--on-sun); --destructive: #ffd0c0;
+}
+[data-now] [data-field] { --hot: #c23f00; --lamp: #2747b8; --dls-accent: #101735; --dls-accent-fg: #ffffff; --dls-accent-rgb: 16 23 53; --link: #2747b8; --raised: var(--field); --destructive: #b3261e; }
+[data-theme="dark"] [data-now] [data-field] { --hot: #ff8a4a; --lamp: #ffc23c; --dls-accent: #ffc23c; --dls-accent-fg: #101735; --dls-accent-rgb: 255 194 60; --link: #ffc766; --destructive: #ff8a7a; }
+:root:root, [data-theme="dark"][data-theme="dark"], [data-now], [data-now] [data-field] {
+  --gray-1: var(--slate-1); --gray-2: var(--slate-2); --gray-3: var(--slate-3); --gray-4: var(--slate-4); --gray-5: var(--slate-5); --gray-6: var(--slate-6); --gray-7: var(--slate-7); --gray-8: var(--slate-8); --gray-9: var(--slate-9); --gray-10: var(--slate-10); --gray-11: var(--slate-11); --gray-12: var(--slate-12);
+  --background: var(--slate-1); --foreground: var(--slate-12); --card: var(--raised); --card-foreground: var(--slate-12);
+  --muted: var(--slate-3); --muted-foreground: var(--slate-10); --accent: var(--slate-3); --accent-foreground: var(--slate-12);
+  --secondary: var(--slate-3); --secondary-foreground: var(--slate-12); --border: var(--slate-5); --input: var(--slate-5);
+  --dls-surface: var(--slate-1); --dls-background: var(--slate-1); --dls-app-bg: var(--slate-1); --dls-canvas: var(--slate-2); --dls-surface-muted: var(--slate-3); --dls-sidebar: var(--slate-2);
+  --dls-text-primary: var(--slate-12); --dls-text-secondary: var(--slate-11); --dls-hover: var(--slate-3); --dls-active: var(--slate-5); --dls-border: var(--slate-5);
+}
+[data-now], [data-field] { color: var(--foreground); }
+/* The field of dots draws the band. Where there is none, it is one plain colour. */
+html:not([data-dots]) [data-now] { background: var(--now); }
+
+/* What was goes under before the edge of now begins, so that nobody has to read words over its dots. */
+.before-now { -webkit-mask-image: linear-gradient(to top, transparent 32px, #000 52px); mask-image: linear-gradient(to top, transparent 32px, #000 52px); padding-bottom: 52px !important; }
+
+/* The hours stand left of what happened, as long as there is room for them. */
+[data-day] { container: day / inline-size; }
+.day-time { display: none; }
+@container day (min-width: 1100px) { .day-time { display: block; position: absolute; right: calc(100% + 28px); width: 180px; } .day-when { display: none; } }
+
+/* The Mac would shine through the sidebar. The night is our own. */
+html.jidai-electron.jidai-platform-mac body { background: var(--sidebar) !important; }
+html.jidai-electron.jidai-platform-mac [data-sidebar="sidebar"] { background: var(--raised) !important; }
+
+/* Something is under way: the footprint's toes light one after the other. */
+@keyframes jidai-toe { 0%, 70%, 100% { opacity: .28; } 20% { opacity: 1; } }
+[data-waiting] [data-toe] { animation: jidai-toe 1.25s linear infinite; }
+[data-waiting] [data-toe="1"] { animation-delay: .12s; }
+[data-waiting] [data-toe="2"] { animation-delay: .24s; }
+[data-waiting] [data-toe="3"] { animation-delay: .36s; }
+[data-waiting] [data-toe="4"] { animation-delay: .48s; }
+@media (prefers-reduced-motion: reduce) { [data-waiting] [data-toe] { animation: none; } }
+@keyframes jidai-breathe { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+
+/* What Jidai says is read, not glanced at. */
+[data-assistant-reply-prose] .prose { font-size: 15.5px; line-height: 25px; }
+[data-assistant-reply-prose] .prose :is(h1, h2) { font-size: 20px; line-height: 28px; font-weight: 600; letter-spacing: -.012em; margin: 26px 0 8px; }
+[data-assistant-reply-prose] .prose :is(h3, h4) { font-size: 16.5px; line-height: 25px; font-weight: 600; margin: 20px 0 6px; }
+[data-assistant-reply-prose] .prose :is(td, th) { font-size: 14.5px; line-height: 22px; padding-block: 8px; }
+[data-assistant-reply-prose] .prose table { border: 0; }
+[data-assistant-reply-prose] .prose :is(th, td) { border: 0; border-bottom: 1px solid var(--dls-border); background: none; padding-inline: 0 20px; text-align: start; vertical-align: top; font-variant-numeric: tabular-nums; }
+[data-assistant-reply-prose] .prose th { color: var(--muted-foreground); font-weight: 500; }
+[data-assistant-reply-prose] .prose tr:last-child td { border-bottom: 0; }
+[data-assistant-reply-prose] .prose a:not([class*="badge"]) { color: var(--link); text-underline-offset: 3px; }
+/* The steps are one quiet line each. */
+[data-activity-label], [data-completed-work-rail] { font-size: 13.5px; }
+
+/* The pages of the settings are read as well. */
+[data-settings] main .text-sm, [data-extensions-main-surface] .text-sm { font-size: 14.5px; line-height: 21px; }
+[data-settings] main .text-xs, [data-extensions-main-surface] .text-xs, [data-settings] main .text-\[11px\], [data-settings] main .text-\[12px\] { font-size: 13px; line-height: 19px; }
+[data-settings] main h3.text-base { font-size: 17px; line-height: 24px; font-weight: 600; }
+
+/* Three corners, no more: 18 for what lies over the window, 13 for what one presses, 10 for the small. Labels are written, not shouted. */
+.uppercase { text-transform: none; letter-spacing: normal; }

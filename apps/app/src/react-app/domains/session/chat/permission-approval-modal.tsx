@@ -1,0 +1,369 @@
+/** @jsxImportSource react */
+import { ChevronRight, RefreshCcw, ShieldCheck } from "@/brand/icons";
+import { useMemo } from "react";
+
+import { ComposerApprovalActions, ComposerApprovalHeader, ComposerApprovalPanel } from "@/react-app/design-system/composer-approval-panel";
+import { Button } from "@/components/ui/button";
+import { parseFilename } from "@/components/tools/path";
+import { t } from "@/i18n";
+import type { PendingPermission } from "@/app/types";
+
+import { AskCard } from "@/brand/ask/ask-card";
+
+type PermissionPresentation = {
+  title: string;
+  message: string;
+  permissionLabel: string;
+  scopeLabel: string;
+  scopeValue: string;
+  isDoomLoop: boolean;
+  note: string | null;
+};
+
+type PermissionDetail = {
+  label: string;
+  value: string;
+  multiline?: boolean;
+};
+
+type PermissionApprovalModalProps = {
+  busy?: boolean;
+  permission: PendingPermission;
+  sourceTitle?: string;
+  respondPermission?: (requestID: string, reply: "once" | "always" | "reject", remember?: "always") => void;
+  safeStringify?: (value: unknown) => string;
+};
+
+const metadataDetailKeys: Array<{ key: string; labelKey: string; multiline?: boolean }> = [
+  { key: "command", labelKey: "session.permission_detail_command", multiline: true },
+  { key: "description", labelKey: "session.permission_detail_description" },
+  { key: "cwd", labelKey: "session.permission_detail_cwd" },
+  { key: "filepath", labelKey: "session.permission_detail_file" },
+  { key: "filePath", labelKey: "session.permission_detail_file" },
+  { key: "path", labelKey: "session.permission_detail_path" },
+  { key: "target", labelKey: "session.permission_detail_target" },
+  { key: "parentDir", labelKey: "session.permission_detail_parent_directory" },
+  { key: "url", labelKey: "session.permission_detail_url" },
+  { key: "query", labelKey: "session.permission_detail_query", multiline: true },
+  { key: "subagent_type", labelKey: "session.permission_detail_agent" },
+  { key: "tool", labelKey: "session.permission_detail_tool" },
+  { key: "files", labelKey: "session.permission_detail_files", multiline: true },
+  { key: "diff", labelKey: "session.permission_detail_diff", multiline: true },
+];
+
+export type FileSendPrompt = { kind: string; remember: Array<"session" | "always"> };
+
+export function permissionFileSend(permission: PendingPermission): FileSendPrompt | null {
+  const value = permission.metadata?.fileSend;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const kind = "kind" in value && typeof value.kind === "string" ? value.kind : null;
+    const remember = "remember" in value && Array.isArray(value.remember) ? value.remember : null;
+    if (kind && remember) {
+      return { kind, remember: remember.flatMap(item => item === "session" || item === "always" ? [item] : []) };
+    }
+  }
+  return permission.permission === "slack_upload_files" ? { kind: permission.permission, remember: [] } : null;
+}
+
+const fileSendTitleKeys: Record<string, string> = {
+  drive_upload_file: "session.file_send_title_drive_upload",
+  drive_push_file: "session.file_send_title_drive_push",
+  gmail_create_draft_with_attachments: "session.file_send_title_gmail_draft",
+  outlook_create_draft_with_attachments: "session.file_send_title_outlook_draft",
+  slack_upload_files: "session.file_send_title_slack_upload",
+};
+
+function fileSendScope(metadata: Record<string, unknown>, kind: string): string {
+  const paths = Array.isArray(metadata.paths) ? metadata.paths.filter(path => typeof path === "string") : [];
+  if (kind === "slack_upload_files") {
+    const target = typeof metadata.target === "string" ? metadata.target : "";
+    return [target, ...paths.map(parseFilename)].filter(Boolean).join("\n");
+  }
+  const files = paths.length ? paths.join(", ") : typeof metadata.path === "string" ? metadata.path : "";
+  return [files, metadata.target, metadata.connectionId].filter(value => typeof value === "string" && value.length > 0).join(" → ");
+}
+
+function readablePermissionLabel(permission: string): string {
+  if (permission === "bash" || permission === "shell") return t("session.permission_kind_shell");
+  if (permission === "drive_upload_file") return t("session.permission_kind_drive_upload");
+  if (permission === "edit") return t("session.permission_kind_edit");
+  if (permission === "read") return t("session.permission_kind_read");
+  if (permission === "external_directory") return t("session.permission_kind_external_directory");
+  if (permission === "task") return t("session.permission_kind_task");
+  if (permission === "todowrite") return t("session.permission_kind_todowrite");
+  if (permission === "question") return t("session.permission_kind_question");
+  if (permission === "skill") return t("session.permission_kind_skill");
+  return permission.replace(/_/g, " ");
+}
+
+function permissionCopy(permission: string): Pick<PermissionPresentation, "title" | "message"> {
+  if (permission === "drive_upload_file") {
+    return { title: t("session.permission_title_drive_upload"), message: t("session.permission_message_drive_upload") };
+  }
+  if (permission === "bash" || permission === "shell") {
+    return {
+      title: t("session.permission_title_bash"),
+      message: t("session.permission_message_bash"),
+    };
+  }
+  if (permission === "edit") {
+    return {
+      title: t("session.permission_title_edit"),
+      message: t("session.permission_message_edit"),
+    };
+  }
+  if (permission === "read") {
+    return {
+      title: t("session.permission_title_read"),
+      message: t("session.permission_message_read"),
+    };
+  }
+  if (permission === "external_directory") {
+    return {
+      title: t("session.permission_title_external_directory"),
+      message: t("session.permission_message_external_directory"),
+    };
+  }
+  if (permission === "task") {
+    return {
+      title: t("session.permission_title_task"),
+      message: t("session.permission_message_task"),
+    };
+  }
+  if (permission === "webfetch") return { title: t("ask.open_page"), message: t("ask.open_page_text") };
+  if (permission === "websearch") return { title: t("ask.search_web"), message: t("ask.search_web_text") };
+  return {
+    title: t("session.permission_title_generic", { permission: readablePermissionLabel(permission) }),
+    message: t("session.permission_message"),
+  };
+}
+
+function permissionTitle(permission: PendingPermission, title: string): string {
+  const name = permission.metadata?.computer;
+  const computer = typeof name === "string" ? name.trim() : "";
+  if (!computer) return title;
+  switch (permission.permission) {
+    case "bash":
+    case "shell": return t("session.permission_title_shell_on_computer", { computer });
+    case "edit": return t("session.permission_title_edit_on_computer", { computer });
+    case "read": return t("session.permission_title_read_on_computer", { computer });
+    default: return t("session.permission_title_on_computer", { title: title.replace(/\s*[?？]$/, ""), computer });
+  }
+}
+
+function fileChangeLine(value: unknown): string | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const path =
+    (typeof record.relativePath === "string" && record.relativePath.trim()) ||
+    (typeof record.filePath === "string" && record.filePath.trim()) ||
+    (typeof record.path === "string" && record.path.trim()) ||
+    null;
+  if (!path) return null;
+  const type = typeof record.type === "string" && record.type.trim() ? record.type.trim() : "change";
+  return `${type}: ${path}`;
+}
+
+function metadataValue(key: string, value: unknown): string | null {
+  if (typeof value === "string") return value.trim() || null;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (key === "files" && Array.isArray(value)) {
+    const lines = value.flatMap((item) => {
+      const line = fileChangeLine(item);
+      return line ? [line] : [];
+    });
+    return lines.length ? lines.join("\n") : null;
+  }
+  return null;
+}
+
+export function permissionDetailRows(metadata: Record<string, unknown>): PermissionDetail[] {
+  const seen = new Set<string>();
+  const rows: PermissionDetail[] = [];
+  for (const item of metadataDetailKeys) {
+    if (seen.has(item.labelKey)) continue;
+    const value = metadataValue(item.key, metadata[item.key]);
+    if (!value) continue;
+    seen.add(item.labelKey);
+    rows.push({
+      label: t(item.labelKey),
+      value,
+      multiline: item.multiline,
+    });
+  }
+  return rows;
+}
+
+function stringifyMetadata(metadata: Record<string, unknown>, safeStringify?: (value: unknown) => string) {
+  try {
+    return safeStringify ? safeStringify(metadata) : JSON.stringify(metadata, null, 2);
+  } catch {
+    return t("session.permission_metadata_unavailable");
+  }
+}
+
+function describePermissionRequest(permission: PendingPermission): PermissionPresentation {
+  const patterns = permission.patterns.filter((pattern) => pattern.trim().length > 0);
+  if (permission.permission === "doom_loop") {
+    const tool =
+      permission.metadata && typeof permission.metadata === "object" && typeof permission.metadata.tool === "string"
+        ? permission.metadata.tool
+        : null;
+
+    return {
+      title: t("session.doom_loop_title"),
+      message: t("session.doom_loop_message"),
+      permissionLabel: t("session.doom_loop_label"),
+      scopeLabel: tool ? t("session.doom_loop_tool_label") : t("session.doom_loop_repeated_call_label"),
+      scopeValue: tool ?? (patterns.length ? patterns.join(", ") : t("session.doom_loop_repeated_tool_call")),
+      isDoomLoop: true,
+      note: t("session.doom_loop_note"),
+    };
+  }
+
+  const fileSend = permissionFileSend(permission);
+  if (fileSend) {
+    const titleKey = fileSendTitleKeys[fileSend.kind];
+    const isSlackUpload = fileSend.kind === "slack_upload_files";
+    return {
+      title: titleKey ? t(titleKey) : t("session.file_send_title"),
+      message: isSlackUpload ? t("session.file_send_message_slack_upload") : t("session.file_send_message"),
+      permissionLabel: t("session.file_send_label"),
+      scopeLabel: t("session.scope_label"),
+      scopeValue: fileSendScope(permission.metadata ?? {}, fileSend.kind) || (isSlackUpload ? "" : patterns[0]) || t("session.permission_scope_empty"),
+      isDoomLoop: false,
+      note: fileSend.remember.includes("always") ? t("session.file_send_note_always")
+        : fileSend.remember.includes("session") ? t("session.file_send_note_session")
+        : t("session.file_send_note_once"),
+    };
+  }
+  const copy = permissionCopy(permission.permission);
+  const uploadPath = permission.permission === "drive_upload_file" && typeof permission.metadata?.path === "string"
+    ? permission.metadata.path : null;
+  return {
+    title: copy.title,
+    message: copy.message,
+    permissionLabel: readablePermissionLabel(permission.permission),
+    scopeLabel: t("session.scope_label"),
+    scopeValue: uploadPath
+      ? [uploadPath, permission.metadata?.target, permission.metadata?.connectionId].filter(value => typeof value === "string" && value.length > 0).join(" → ")
+      : (patterns.join(", ") || t("session.permission_scope_empty")),
+    isDoomLoop: false,
+    note: uploadPath
+      ? permissionCanRemember(permission) ? t("session.permission_drive_session_scope")
+        : typeof permission.metadata?.connectionId !== "string" ? t("session.permission_drive_default_account") : null
+      : null,
+  };
+}
+
+export function permissionCanRemember(permission: PendingPermission): boolean {
+  return Array.isArray(permission.always) && permission.always.some(value => typeof value === "string" && value.length > 0);
+}
+
+export function PermissionApprovalPanel(props: PermissionApprovalModalProps) {
+  const { permission } = props;
+  const fileSend = permissionFileSend(permission);
+  const canRemember = fileSend ? fileSend.remember.includes("session") : permissionCanRemember(permission);
+  const canAlways = fileSend?.remember.includes("always") === true;
+  // The engine keeps an "always" beyond this conversation, so it says so, and says what it would cover.
+  const forGood = canRemember && !fileSend && permission.protocol === "v2" && Array.isArray(permission.always) ? permission.always.filter((value): value is string => typeof value === "string" && value.length > 0) : null;
+  const presentation = useMemo(() => describePermissionRequest(permission), [permission]);
+  const note = presentation.note;
+  const metadata = permission.metadata ?? {};
+  const hasMetadata = Object.keys(metadata).length > 0;
+  const title = permissionTitle(permission, presentation.title);
+  const Icon = presentation.isDoomLoop ? RefreshCcw : ShieldCheck;
+  const disabled = props.busy || !props.respondPermission;
+  const respond = (decision: "once" | "reject") => props.respondPermission?.(permission.id, decision);
+
+  if (!fileSend && permission.permission !== "drive_upload_file") {
+    return (
+      <AskCard permission={permission} title={title} message={presentation.message} source={props.sourceTitle}
+        disabled={disabled} always={canRemember && Array.isArray(permission.always) ? permission.always.filter((value): value is string => typeof value === "string" && value.length > 0) : null}
+        onAnswer={(reply) => props.respondPermission?.(permission.id, reply)} />
+    );
+  }
+
+  return (
+    <ComposerApprovalPanel data-permission-approval="">
+      <ComposerApprovalHeader stacked={canAlways} icon={<Icon size={16} strokeWidth={1.9} />}
+        title={title}
+        actions={<ComposerApprovalActions disabled={disabled}
+          onDeny={() => respond("reject")} onAllowOnce={() => respond("once")}>
+            {canRemember ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => props.respondPermission?.(permission.id, "always")}
+                disabled={disabled}
+              >
+                {fileSend ? t("session.file_send_allow_chat") : forGood ? t("session.allow_always") : t("session.allow_for_session")}
+              </Button>
+            ) : null}
+            {canAlways ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => props.respondPermission?.(permission.id, "always", "always")}
+                disabled={disabled}
+              >
+                {t("session.file_send_allow_always")}
+              </Button>
+            ) : null}
+        </ComposerApprovalActions>}>
+        <div>{presentation.message}</div>
+              {props.sourceTitle ? (
+                <div
+                  data-permission-source="child-session"
+                  className="mt-1 text-[12px] font-medium leading-5 text-amber-11"
+                >
+                  {t("session.permission_requested_by", { session: props.sourceTitle })}
+                </div>
+              ) : null}
+              {note ? (
+                <div className="mt-1 text-[12px] leading-5 text-dls-secondary">{note}</div>
+              ) : null}
+              {forGood?.length && !note ? (
+                <div data-permission-for-good="" className="mt-1 wrap-anywhere text-[12px] leading-5 text-dls-secondary">
+                  {t("session.allow_always_note", { what: forGood.map((value) => value === "*" ? t("permissions.always_everything") : value).join(", ") })}
+                </div>
+              ) : null}
+      </ComposerApprovalHeader>
+
+        <div className="border-t border-dls-border px-4 py-3">
+          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+            <div>
+              <div className="text-xs font-medium text-dls-secondary">
+                {t("session.permission_label")}
+              </div>
+              <div className="mt-1 font-mono text-[12px] leading-5 text-dls-text">
+                {presentation.permissionLabel}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs font-medium text-dls-secondary">
+                {presentation.scopeLabel}
+              </div>
+              <div title={presentation.scopeValue} className={`mt-1 max-h-36 overflow-y-auto wrap-anywhere text-sm leading-5 text-dls-text ${fileSend?.kind === "slack_upload_files" ? "whitespace-pre-line" : "whitespace-pre-wrap"}`}>
+                {presentation.scopeValue}
+              </div>
+            </div>
+          </div>
+
+          {hasMetadata ? (
+            <details className="group mt-3 rounded-xl border border-dls-border bg-dls-surface px-3 py-2">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-[12px] font-medium text-dls-text">
+                <span>{t("session.details_label")}</span>
+                <ChevronRight size={14} className="text-dls-secondary transition-transform group-open:rotate-90" />
+              </summary>
+              <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-dls-hover/45 px-3 py-2 text-[11px] leading-5 text-dls-secondary">
+                {stringifyMetadata(metadata, props.safeStringify)}
+              </pre>
+            </details>
+          ) : null}
+        </div>
+    </ComposerApprovalPanel>
+  );
+}

@@ -1,0 +1,1216 @@
+import { useSyncExternalStore } from "react";
+import { featureAnalytics } from "@/app/lib/analytics";
+import { connectorAnalyticsIdentity } from "@/react-app/domains/connections/analytics-feature-identities";
+
+import { applyEdits, modify, parse, printParseErrorCode } from "jsonc-parser";
+
+import { t } from "../../../i18n";
+import {
+  getMcpServerName,
+  isBuiltInJidaiExtension,
+  MCP_QUICK_CONNECT,
+  type McpDirectoryInfo,
+} from "../../../app/constants";
+import { extensionResource } from "../../../app/extensions";
+import { createClient, unwrap } from "../../../app/lib/engine-client";
+import { finishPerf, perfNow, recordPerfLog } from "../../../app/lib/perf-log";
+import {
+  assertDesktopWebUrl,
+  openDesktopUrl,
+  readEngineConfig,
+  writeEngineConfig,
+  type EngineConfigFile,
+} from "../../../app/lib/desktop";
+import { toSessionTransportDirectory } from "../../../app/lib/session-scope";
+import {
+  normalizeMcpServerCommand,
+  normalizeMcpSlug,
+  parseMcpServersFromContent,
+  removeMcpFromConfig,
+  validateMcpServerName,
+} from "../../../app/mcp";
+import {
+  buildJidaiWorkspaceBaseUrl,
+  type JidaiServerClient,
+} from "../../../app/lib/jidai-server";
+import type {
+  Client,
+  McpServerEntry,
+  McpStatusMap,
+  ReloadReason,
+  ReloadTrigger,
+} from "../../../app/types";
+import { isDesktopRuntime, normalizeDirectoryPath, safeStringify } from "../../../app/utils";
+import { conflictsWithJidaiConnect } from "./mcp-connection-boundary";
+import { isEngineV2Client } from "../../../app/lib/engine-v2-adapter";
+import { logoutV2Mcp } from "./chat-engine-mcp-auth";
+import { readChatEngineMcpStatus } from "./chat-engine-mcp-status";
+
+import type { JidaiServerStore } from "./jidai-server-store";
+import { attemptSilentMcpReauth } from "./mcp-silent-reauth";
+import {
+  createMcpStatusSynchronizer,
+  resolveObservedMcpStatus,
+  type McpStatusRefreshToken,
+} from "./mcp-status-synchronization";
+
+type SetStateAction<T> = T | ((current: T) => T);
+
+const LOCAL_JIDAI_SERVER_RECOVERY_TIMEOUT_MS = 30_000;
+
+async function withLocalJidaiServerRecoveryTimeout<T>(
+  task: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(t("mcp.connect_failed"))), timeoutMs);
+  });
+  try {
+    return await Promise.race([task, timeout]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+export type ConnectionsStoreSnapshot = {
+  mcpServers: McpServerEntry[];
+  mcpStatus: string | null;
+  mcpLastUpdatedAt: number | null;
+  mcpStatuses: McpStatusMap;
+  mcpConnectingName: string | null;
+  selectedMcp: string | null;
+  mcpAuthModalOpen: boolean;
+  mcpAuthEntry: McpDirectoryInfo | null;
+  mcpAuthNeedsReload: boolean;
+  managedOAuthAvailable: boolean;
+};
+
+type MutableState = ConnectionsStoreSnapshot;
+
+export type ConnectionsStore = ReturnType<typeof createConnectionsStore>;
+
+export type McpConnectResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
+export function createConnectionsStore(options: {
+  client: () => Client | null;
+  chatClient?: () => Client | null;
+  setClient: (value: Client | null) => void;
+  projectDir: () => string;
+  selectedWorkspaceId: () => string;
+  selectedWorkspaceRoot: () => string;
+  workspaceType: () => "local";
+  jidaiServer: JidaiServerStore;
+  runtimeWorkspaceId: () => string | null;
+  ensureRuntimeWorkspaceId?: () => Promise<string | null | undefined>;
+  localJidaiServerRecoveryTimeoutMs?: number;
+  setProjectDir?: (value: string) => void;
+  developerMode: () => boolean;
+  markReloadRequired?: (reason: ReloadReason, trigger?: ReloadTrigger) => void;
+}) {
+  const listeners = new Set<() => void>();
+
+  let started = false;
+  let disposed = false;
+  let lastWorkspaceContextKey = "";
+  let lastProjectDir = "";
+  let snapshot: ConnectionsStoreSnapshot;
+  const mcpStatusSynchronizer = createMcpStatusSynchronizer();
+  const authStatusPolls = new Set<string>();
+
+  let state: MutableState = {
+    mcpServers: [],
+    mcpStatus: null,
+    mcpLastUpdatedAt: null,
+    mcpStatuses: {},
+    mcpConnectingName: null,
+    selectedMcp: null,
+    mcpAuthModalOpen: false,
+    mcpAuthEntry: null,
+    mcpAuthNeedsReload: false,
+    managedOAuthAvailable: true,
+  };
+
+  const emitChange = () => {
+    for (const listener of listeners) listener();
+  };
+
+  const refreshSnapshot = () => {
+    snapshot = {
+      mcpServers: state.mcpServers,
+      mcpStatus: state.mcpStatus,
+      mcpLastUpdatedAt: state.mcpLastUpdatedAt,
+      mcpStatuses: state.mcpStatuses,
+      mcpConnectingName: state.mcpConnectingName,
+      selectedMcp: state.selectedMcp,
+      mcpAuthModalOpen: state.mcpAuthModalOpen,
+      mcpAuthEntry: state.mcpAuthEntry,
+      mcpAuthNeedsReload: state.mcpAuthNeedsReload,
+      managedOAuthAvailable: state.managedOAuthAvailable,
+    };
+  };
+
+  const mutateState = (updater: (current: MutableState) => MutableState) => {
+    state = updater(state);
+    refreshSnapshot();
+    emitChange();
+  };
+
+  const setStateField = <K extends keyof MutableState>(key: K, value: MutableState[K]) => {
+    if (Object.is(state[key], value)) return;
+    mutateState((current) => ({ ...current, [key]: value }));
+  };
+
+  const applyStateAction = <T,>(current: T, next: SetStateAction<T>) =>
+    typeof next === "function" ? (next as (value: T) => T)(current) : next;
+
+  const getWorkspaceContextKey = () => {
+    const workspaceId = options.selectedWorkspaceId().trim();
+    const root = normalizeDirectoryPath(options.selectedWorkspaceRoot().trim());
+    const runtimeWorkspaceId = (options.runtimeWorkspaceId() ?? "").trim();
+    const workspaceType = options.workspaceType();
+    return `${workspaceType}:${workspaceId}:${root}:${runtimeWorkspaceId}`;
+  };
+
+  const getJidaiSnapshot = () => options.jidaiServer.getSnapshot();
+
+  const resolveJidaiWorkspaceId = async () => {
+    const current = options.runtimeWorkspaceId()?.trim();
+    if (current) return current;
+    const jidaiSnapshot = getJidaiSnapshot();
+    if (jidaiSnapshot.jidaiServerStatus !== "connected" || !jidaiSnapshot.jidaiServerClient) {
+      return null;
+    }
+    const ensured = (await options.ensureRuntimeWorkspaceId?.())?.trim();
+    if (ensured) return ensured;
+    return options.workspaceType() === "local" ? options.selectedWorkspaceId().trim() || null : null;
+  };
+
+  const resolveConfigJidaiTarget = async (mode: "read" | "write") => {
+    const jidaiSnapshot = getJidaiSnapshot();
+    const jidaiClient = jidaiSnapshot.jidaiServerClient;
+    const jidaiWorkspaceId = await resolveJidaiWorkspaceId();
+    const hasJidaiTarget =
+      jidaiSnapshot.jidaiServerStatus === "connected" &&
+      Boolean(jidaiClient && jidaiWorkspaceId);
+    const canUseJidaiServer =
+      hasJidaiTarget &&
+      jidaiSnapshot.jidaiServerCapabilities?.config?.[mode] !== false;
+    return {
+      jidaiClient,
+      jidaiWorkspaceId,
+      hasJidaiTarget,
+      canUseJidaiServer,
+    };
+  };
+
+  const resolveMcpJidaiTarget = async (mode: "read" | "write") => {
+    let jidaiSnapshot = getJidaiSnapshot();
+    let jidaiClient = jidaiSnapshot.jidaiServerClient;
+    let jidaiWorkspaceId = await resolveJidaiWorkspaceId();
+    if ((!jidaiClient || !jidaiWorkspaceId || jidaiSnapshot.jidaiServerStatus !== "connected")
+      && isDesktopRuntime()
+      && options.workspaceType() === "local") {
+      jidaiClient = await withLocalJidaiServerRecoveryTimeout(
+        options.jidaiServer.ensureLocalJidaiServerClient(),
+        options.localJidaiServerRecoveryTimeoutMs ?? LOCAL_JIDAI_SERVER_RECOVERY_TIMEOUT_MS,
+      );
+      jidaiSnapshot = getJidaiSnapshot();
+      jidaiWorkspaceId = options.runtimeWorkspaceId()?.trim()
+        || (await options.ensureRuntimeWorkspaceId?.())?.trim()
+        || options.selectedWorkspaceId().trim()
+        || null;
+    }
+    const hasJidaiTarget =
+      Boolean(jidaiClient && jidaiWorkspaceId);
+    const canUseJidaiServer =
+      hasJidaiTarget &&
+      jidaiSnapshot.jidaiServerCapabilities?.mcp?.[mode] !== false;
+    return {
+      jidaiClient,
+      jidaiWorkspaceId,
+      hasJidaiTarget,
+      canUseJidaiServer,
+    };
+  };
+
+  const filterConfiguredStatuses = (status: McpStatusMap, entries: McpServerEntry[]) => {
+    const next: McpStatusMap = {};
+    for (const entry of entries) {
+      const resolved = resolveObservedMcpStatus(status, entry);
+      if (resolved && resolved.status !== "disconnected") next[entry.name] = resolved;
+    }
+    return next;
+  };
+
+  const readMcpConfigFile = async (scope: "project" | "global"): Promise<EngineConfigFile | null> => {
+    const projectDir = options.projectDir().trim();
+    const { jidaiClient, jidaiWorkspaceId, hasJidaiTarget, canUseJidaiServer } =
+      await resolveConfigJidaiTarget("read");
+
+    if (canUseJidaiServer && jidaiClient && jidaiWorkspaceId) {
+      return jidaiClient.readEngineConfigFile(jidaiWorkspaceId, scope);
+    }
+
+    if (hasJidaiTarget) {
+      return null;
+    }
+
+    if (options.workspaceType() !== "local" || !isDesktopRuntime()) {
+      return null;
+    }
+
+    return readEngineConfig(scope, projectDir) as Promise<EngineConfigFile>;
+  };
+
+  const ensureActiveClient = async () => {
+    let activeClient = options.client();
+    if (activeClient) {
+      return activeClient;
+    }
+
+    const jidaiSnapshot = getJidaiSnapshot();
+    const jidaiBaseUrl = jidaiSnapshot.jidaiServerBaseUrl.trim();
+    const token = jidaiSnapshot.jidaiServerAuth.token?.trim();
+    if (!jidaiBaseUrl || !token) {
+      return null;
+    }
+
+    const mountedBaseUrl =
+      buildJidaiWorkspaceBaseUrl(jidaiBaseUrl, await resolveJidaiWorkspaceId()) ?? jidaiBaseUrl;
+    activeClient = createClient(`${mountedBaseUrl.replace(/\/+$/, "")}/engine1`, undefined, {
+      token,
+      mode: "jidai",
+    });
+    options.setClient(activeClient);
+    return activeClient;
+  };
+
+  const resolveWritableJidaiTarget = async () => {
+    return resolveMcpJidaiTarget("write");
+  };
+
+  const resolveProjectDir = async (activeClient: Client | null, currentProjectDir: string) => {
+    let resolvedProjectDir = currentProjectDir;
+    if (!resolvedProjectDir && activeClient) {
+      try {
+        const pathInfo = unwrap(await activeClient.path.get());
+        const discoveredRaw = toSessionTransportDirectory(pathInfo.directory ?? "");
+        const discovered = discoveredRaw.replace(/^\/private\/tmp(?=\/|$)/, "/tmp");
+        if (discovered) {
+          resolvedProjectDir = discovered;
+          options.setProjectDir?.(discovered);
+        }
+      } catch {
+      }
+    }
+
+    return resolvedProjectDir;
+  };
+
+  const listMcpFromJidaiServer = async (projectDir: string) => {
+    const jidaiSnapshot = getJidaiSnapshot();
+    const { jidaiClient, jidaiWorkspaceId, hasJidaiTarget, canUseJidaiServer } =
+      await resolveMcpJidaiTarget("read");
+    const canTryJidaiServer = canUseJidaiServer;
+
+    recordPerfLog(options.developerMode(), "mcp.refresh", "server-path-check", {
+      workspaceType: options.workspaceType(),
+      projectDir: projectDir || null,
+      jidaiStatus: jidaiSnapshot.jidaiServerStatus,
+      hasJidaiClient: Boolean(jidaiClient),
+      jidaiWorkspaceId: jidaiWorkspaceId ?? null,
+      canReadMcp: jidaiSnapshot.jidaiServerCapabilities?.mcp?.read ?? null,
+      canTryJidaiServer,
+    });
+
+    if (hasJidaiTarget && !canTryJidaiServer) {
+      throw new Error("Jidai server cannot read MCP config for this workspace.");
+    }
+
+    if (!canTryJidaiServer || !jidaiClient || !jidaiWorkspaceId) return null;
+
+    const response = await jidaiClient.listMcp(jidaiWorkspaceId);
+    const next = response.items.map((entry) => ({
+      name: entry.name,
+      config: normalizeMcpServerCommand(entry.config as McpServerEntry["config"]),
+      source: entry.source,
+      managedOAuth: entry.managedOAuth,
+    }));
+    const engineSync = response.engineSync ?? null;
+
+    let nextStatuses: McpStatusMap = {};
+    try {
+      nextStatuses = filterConfiguredStatuses(await readChatEngineMcpStatus(jidaiClient, jidaiWorkspaceId), next);
+    } catch {
+      nextStatuses = {};
+    }
+
+    for (const entry of next) {
+      const managed = entry.managedOAuth;
+      if (!managed) continue;
+      if (!managed.enabled) {
+        nextStatuses[entry.name] = { status: "disabled" };
+      } else if (managed.status === "reconnect_required") {
+        nextStatuses[entry.name] = { status: "reconnect_required" };
+      } else if (managed.status === "needs_auth" || managed.status === "connecting") {
+        nextStatuses[entry.name] = { status: "needs_auth" };
+      } else if (!nextStatuses[entry.name]) {
+        nextStatuses[entry.name] = { status: "connected" };
+      }
+    }
+
+    recordPerfLog(options.developerMode(), "mcp.refresh", "server-path-result", {
+      count: next.length,
+      names: next.map((entry) => entry.name),
+      sources: next.map((entry) => entry.source ?? "unknown"),
+      engineSyncStatus: engineSync?.status ?? null,
+    });
+
+    return {
+      next,
+      nextStatuses,
+      engineSync,
+      managedOAuthAvailable: response.managedOAuthState?.available ?? true,
+    };
+  };
+
+  async function healUnhealthyMcpEntries(
+    servers: McpServerEntry[],
+    statuses: McpStatusMap,
+    refreshToken: McpStatusRefreshToken,
+  ) {
+    if (disposed || snapshot.mcpAuthModalOpen || snapshot.mcpConnectingName) return;
+    const activeClient = options.chatClient?.() ?? options.client();
+    const projectDir = options.projectDir().trim();
+    if (!activeClient || !projectDir) return;
+    const attempted = await attemptSilentMcpReauth({
+      client: activeClient,
+      directory: projectDir,
+      servers,
+      statuses,
+    }).catch(() => false);
+    if (!attempted || disposed || !mcpStatusSynchronizer.isCurrent(refreshToken)) return;
+    await refreshMcpServers();
+  }
+
+  async function refreshMcpServers() {
+    if (disposed) return;
+
+    const refreshToken = mcpStatusSynchronizer.beginRefresh(getWorkspaceContextKey());
+    const isCurrentRefresh = () => !disposed && mcpStatusSynchronizer.isCurrent(refreshToken);
+    const projectDir = options.projectDir().trim();
+    try {
+      if (isCurrentRefresh()) setStateField("mcpStatus", null);
+      const serverResult = await listMcpFromJidaiServer(projectDir);
+      if (serverResult) {
+        const failedNames = serverResult.engineSync?.status === "failed"
+          ? serverResult.engineSync.failures.map((failure) => failure.name).join(", ")
+          : "";
+        const projectedStatuses = mcpStatusSynchronizer.project(
+          refreshToken,
+          serverResult.nextStatuses,
+          serverResult.next,
+        );
+        if (!projectedStatuses) return;
+        mutateState((current) => ({
+          ...current,
+          mcpServers: serverResult.next,
+          mcpLastUpdatedAt: Date.now(),
+          mcpStatuses: projectedStatuses,
+          managedOAuthAvailable: serverResult.managedOAuthAvailable,
+          mcpStatus: failedNames
+            ? `Some MCPs could not be registered with the engine: ${failedNames}. They may appear disconnected — try reloading the engine.`
+            : null,
+        }));
+        void healUnhealthyMcpEntries(serverResult.next, projectedStatuses, refreshToken);
+        return;
+      }
+    } catch (error) {
+      recordPerfLog(options.developerMode(), "mcp.refresh", "server-path-error", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+      const serverTarget = await resolveMcpJidaiTarget("read").catch(() => null);
+      if (!isCurrentRefresh()) return;
+      if (serverTarget?.hasJidaiTarget) {
+        mutateState((current) => ({
+          ...current,
+          mcpServers: [],
+          mcpStatuses: {},
+          mcpStatus: error instanceof Error ? error.message : "Failed to load MCP servers",
+        }));
+        return;
+      }
+    }
+
+    if (!isDesktopRuntime()) {
+      if (!isCurrentRefresh()) return;
+      mutateState((current) => ({
+        ...current,
+        mcpStatus: "MCP configuration is only available for local folders.",
+        mcpServers: [],
+        mcpStatuses: {},
+      }));
+      return;
+    }
+
+    if (!projectDir) {
+      if (!isCurrentRefresh()) return;
+      mutateState((current) => ({
+        ...current,
+        mcpStatus: "Pick a folder to load MCP servers.",
+        mcpServers: [],
+        mcpStatuses: {},
+      }));
+      return;
+    }
+
+    try {
+      if (isCurrentRefresh()) setStateField("mcpStatus", null);
+      recordPerfLog(options.developerMode(), "mcp.refresh", "desktop-project-fallback", {
+        projectDir,
+      });
+      const [globalConfig, projectConfig] = await Promise.all([
+        readEngineConfig("global", projectDir) as Promise<EngineConfigFile>,
+        readEngineConfig("project", projectDir) as Promise<EngineConfigFile>,
+      ]);
+      const globalServers = globalConfig.exists && globalConfig.content
+        ? parseMcpServersFromContent(globalConfig.content).map((entry) => ({
+          ...entry,
+          source: "config.global" as const,
+        }))
+        : [];
+      const projectServers = projectConfig.exists && projectConfig.content
+        ? parseMcpServersFromContent(projectConfig.content)
+        : [];
+      const projectNames = new Set(projectServers.map((entry) => entry.name));
+      const fileServers = [
+        ...globalServers.filter((entry) => !projectNames.has(entry.name)),
+        ...projectServers,
+      ];
+      const fileNames = new Set(fileServers.map((entry) => entry.name));
+      const runtimeServers = state.mcpServers.filter(
+        (entry) => entry.source === "config.remote" && !fileNames.has(entry.name),
+      );
+      const next = [...fileServers, ...runtimeServers];
+
+      recordPerfLog(options.developerMode(), "mcp.refresh", "desktop-project-fallback-result", {
+        globalConfigPath: globalConfig.path,
+        projectConfigPath: projectConfig.path,
+        count: next.length,
+        names: next.map((entry) => entry.name),
+        sources: next.map((entry) => entry.source ?? "unknown"),
+      });
+
+      if (!globalConfig.exists && !projectConfig.exists && runtimeServers.length === 0) {
+        if (!isCurrentRefresh()) return;
+        mutateState((current) => ({
+          ...current,
+          mcpServers: [],
+          mcpStatuses: {},
+          mcpStatus: "No jidai-code.json found yet. Create one by connecting an MCP.",
+        }));
+        return;
+      }
+
+      let nextStatuses = state.mcpStatuses;
+      const activeClient = options.client();
+      if (activeClient) {
+        try {
+          const status = unwrap(await activeClient.mcp.status({ directory: projectDir }));
+          nextStatuses = filterConfiguredStatuses(status as McpStatusMap, next);
+        } catch {
+          nextStatuses = {};
+        }
+      }
+
+      const projectedStatuses = mcpStatusSynchronizer.project(refreshToken, nextStatuses, next);
+      if (!projectedStatuses) return;
+      mutateState((current) => ({
+        ...current,
+        mcpServers: next,
+        mcpLastUpdatedAt: Date.now(),
+        mcpStatuses: projectedStatuses,
+        mcpStatus: null,
+      }));
+      void healUnhealthyMcpEntries(next, projectedStatuses, refreshToken);
+    } catch (error) {
+      if (!isCurrentRefresh()) return;
+      mutateState((current) => ({
+        ...current,
+        mcpServers: [],
+        mcpStatuses: {},
+        mcpStatus: error instanceof Error ? error.message : "Failed to load MCP servers",
+      }));
+    }
+  }
+
+  function builtInMcp(name: string) {
+    return MCP_QUICK_CONNECT.find((entry) =>
+      isBuiltInJidaiExtension(entry) && getMcpServerName(entry) === name,
+    );
+  }
+
+  async function connectMcp(entry: McpDirectoryInfo): Promise<McpConnectResult> {
+    const builtIn = builtInMcp(getMcpServerName(entry));
+    if (builtIn) entry = builtIn;
+    const startedAt = perfNow();
+    const jidaiSnapshot = getJidaiSnapshot();
+    const serverOnly = !isDesktopRuntime() && jidaiSnapshot.jidaiServerStatus === "connected";
+    const projectDir = options.projectDir().trim();
+    const entryType = entry.type ?? "remote";
+
+    recordPerfLog(options.developerMode(), "mcp.connect", "start", {
+      name: entry.name,
+      type: entryType,
+      serverOnly,
+      projectDir: projectDir || null,
+    });
+
+    const { jidaiClient, jidaiWorkspaceId, hasJidaiTarget, canUseJidaiServer } =
+      await resolveWritableJidaiTarget();
+
+    if (serverOnly && !canUseJidaiServer) {
+      const error = "Jidai server unavailable. MCP config is read-only.";
+      setStateField("mcpStatus", error);
+      finishPerf(options.developerMode(), "mcp.connect", "blocked", startedAt, {
+        reason: "jidai-server-unavailable",
+      });
+      return { ok: false, error };
+    }
+
+    if (hasJidaiTarget && !canUseJidaiServer) {
+      const error = "Jidai server MCP config is read-only.";
+      setStateField("mcpStatus", error);
+      finishPerf(options.developerMode(), "mcp.connect", "blocked", startedAt, {
+        reason: "jidai-server-read-only",
+      });
+      return { ok: false, error };
+    }
+
+    if (!canUseJidaiServer && !isDesktopRuntime()) {
+      const error = t("mcp.desktop_required");
+      setStateField("mcpStatus", error);
+      finishPerf(options.developerMode(), "mcp.connect", "blocked", startedAt, {
+        reason: "desktop-required",
+      });
+      return { ok: false, error };
+    }
+
+    if (!serverOnly && !projectDir && !canUseJidaiServer) {
+      const error = t("mcp.pick_workspace_first");
+      setStateField("mcpStatus", error);
+      finishPerf(options.developerMode(), "mcp.connect", "blocked", startedAt, {
+        reason: "missing-workspace",
+      });
+      return { ok: false, error };
+    }
+
+    const activeClient = canUseJidaiServer ? options.client() ?? await ensureActiveClient().catch(() => null) : await ensureActiveClient();
+    if (!activeClient && !canUseJidaiServer) {
+      const error = t("mcp.connect_server_first");
+      setStateField("mcpStatus", error);
+      finishPerf(options.developerMode(), "mcp.connect", "blocked", startedAt, {
+        reason: "no-active-client",
+      });
+      return { ok: false, error };
+    }
+
+    const resolvedProjectDir = activeClient ? await resolveProjectDir(activeClient, projectDir) : projectDir;
+    if (!resolvedProjectDir && !canUseJidaiServer) {
+      const error = t("mcp.pick_workspace_first");
+      setStateField("mcpStatus", error);
+      finishPerf(options.developerMode(), "mcp.connect", "blocked", startedAt, {
+        reason: "missing-workspace-after-discovery",
+      });
+      return { ok: false, error };
+    }
+
+    const slug = entry.id ?? getMcpServerName(entry);
+    const action = snapshot.mcpServers.some((server) => server.name === slug) ? "updated" : "added";
+
+    if (conflictsWithJidaiConnect(entry)) {
+      const error = t("mcp.name_reserved_jidai_connect");
+      setStateField("mcpStatus", error);
+      finishPerf(options.developerMode(), "mcp.connect", "blocked", startedAt, {
+        reason: "jidai-connect-name-reserved",
+      });
+      return { ok: false, error };
+    }
+
+    try {
+      mutateState((current) => ({ ...current, mcpStatus: null, mcpConnectingName: entry.name }));
+
+      if (entry.managedOAuth) {
+        if (!isDesktopRuntime()) {
+          throw new Error("Jidai-managed MCP OAuth is currently available for local desktop workspaces only.");
+        }
+        if (entryType !== "remote" || !entry.url) {
+          throw new Error("Jidai-managed OAuth requires a remote MCP URL.");
+        }
+        if (!canUseJidaiServer || !jidaiClient || !jidaiWorkspaceId) {
+          throw new Error("The local Jidai server is required for managed MCP sign-in.");
+        }
+        const result = await jidaiClient.addManagedMcp(jidaiWorkspaceId, {
+          name: slug,
+          url: entry.url,
+          oauth: {
+            applicationType: "native",
+            requestedScopes: entry.oauthConfig?.scope?.split(/\s+/).filter(Boolean),
+            clientId: entry.oauthConfig?.clientId,
+            clientSecret: entry.oauthConfig?.clientSecret,
+          },
+        });
+        if (action === "added") featureAnalytics.connectionAdded(connectorAnalyticsIdentity(entry));
+        const connected = await waitForManagedMcpAuthorization(
+          jidaiClient,
+          jidaiWorkspaceId,
+          slug,
+          result,
+        );
+        options.markReloadRequired?.("mcp", { type: "mcp", name: slug, action });
+        await refreshMcpServers();
+        if (connected) {
+          featureAnalytics.connectionSignInSucceeded(connectorAnalyticsIdentity(entry));
+          setStateField("mcpStatus", t("mcp.connected"));
+        }
+        finishPerf(options.developerMode(), "mcp.connect", connected ? "done" : "blocked", startedAt, {
+          name: entry.name,
+          type: entryType,
+          slug,
+        });
+        return connected
+          ? { ok: true }
+          : {
+              ok: false,
+              error: state.mcpStatus ?? "MCP sign-in is still pending. Finish it in your browser, then refresh connections.",
+            };
+      }
+
+      let resolvedUrl = entry.url;
+      let resolvedHeaders: Record<string, string> | undefined;
+
+      const mcpEntryConfig: Record<string, unknown> = {
+        type: entryType,
+        enabled: true,
+      };
+
+      if (entryType === "remote") {
+        if (!resolvedUrl) {
+          throw new Error("Missing MCP URL. Is the Jidai desktop app running?");
+        }
+        mcpEntryConfig["url"] = resolvedUrl;
+        if (resolvedHeaders) {
+          mcpEntryConfig["headers"] = resolvedHeaders;
+          mcpEntryConfig["oauth"] = false;
+        }
+        if (!resolvedHeaders) {
+          if (entry.oauthConfig) {
+            mcpEntryConfig["oauth"] = entry.oauthConfig;
+          } else if (entry.oauth) {
+            mcpEntryConfig["oauth"] = {};
+          }
+        }
+      }
+
+      if (entryType === "local") {
+        const command = entry.command;
+        if (!command?.length) {
+          throw new Error("Missing MCP command.");
+        }
+        mcpEntryConfig["command"] = command;
+      }
+
+      if (canUseJidaiServer && jidaiClient && jidaiWorkspaceId) {
+        await jidaiClient.addMcp(jidaiWorkspaceId, {
+          name: slug,
+          config: mcpEntryConfig,
+        });
+      } else {
+        if (!activeClient || !resolvedProjectDir) {
+          throw new Error(t("mcp.connect_server_first"));
+        }
+        const configFile = await readEngineConfig("project", resolvedProjectDir) as EngineConfigFile;
+
+        const raw = configFile.exists && configFile.content?.trim()
+          ? configFile.content
+          : "{}\n";
+
+        const parseErrors: Array<{ error: number; offset: number; length: number }> = [];
+        parse(raw, parseErrors, { allowTrailingComma: true });
+        if (parseErrors.length > 0) {
+          const details = parseErrors
+            .map((entry) => printParseErrorCode(entry.error))
+            .join(", ");
+          throw new Error(`Failed to parse the settings file: ${details}`);
+        }
+
+        let updated = raw;
+        const formattingOptions = { insertSpaces: true, tabSize: 2, eol: "\n" };
+        updated = applyEdits(
+          updated,
+          modify(updated, ["mcp", slug], mcpEntryConfig, { formattingOptions }),
+        );
+
+        const writeResult = await writeEngineConfig(
+          "project",
+          resolvedProjectDir,
+          updated.endsWith("\n") ? updated : `${updated}\n`,
+        ) as { ok: boolean; stderr?: string; stdout?: string };
+        if (!writeResult.ok) {
+          throw new Error(writeResult.stderr || writeResult.stdout || "Failed to write jidai-code.json");
+        }
+      }
+
+      if (canUseJidaiServer && jidaiClient && jidaiWorkspaceId) {
+      } else {
+        if (!activeClient || !resolvedProjectDir) {
+          throw new Error(t("mcp.connect_server_first"));
+        }
+        const mcpAddConfig =
+          entryType === "remote"
+            ? {
+                type: "remote" as const,
+                url: resolvedUrl ?? entry.url!,
+                enabled: true,
+                ...(resolvedHeaders ? { headers: resolvedHeaders, oauth: false as const } : {}),
+                ...(!resolvedHeaders && entry.oauthConfig ? { oauth: entry.oauthConfig } : {}),
+                ...(!resolvedHeaders && !entry.oauthConfig && entry.oauth ? { oauth: {} } : {}),
+              }
+            : {
+                type: "local" as const,
+                command: (mcpEntryConfig["command"] as string[]) ?? entry.command!,
+                enabled: true,
+                ...(mcpEntryConfig["environment"]
+                  ? { environment: mcpEntryConfig["environment"] as Record<string, string> }
+                  : {}),
+              };
+
+        unwrap(
+          await activeClient.mcp.add({
+            directory: resolvedProjectDir,
+            name: slug,
+            config: mcpAddConfig,
+          }),
+        );
+      }
+      if (action === "added") featureAnalytics.connectionAdded(connectorAnalyticsIdentity(entry));
+      options.markReloadRequired?.("mcp", { type: "mcp", name: slug, action });
+      await refreshMcpServers();
+
+      let needsAuth = Boolean(entry.oauth) && !resolvedHeaders;
+      if (!needsAuth && entryType === "remote" && !resolvedHeaders) {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const detected = snapshot.mcpStatuses[slug]?.status;
+          if (detected === "needs_auth" || detected === "needs_client_registration") {
+            needsAuth = true;
+            break;
+          }
+          if (detected === "connected" || detected === "failed" || detected === "disabled") break;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          await refreshMcpServers();
+        }
+      }
+
+      if (needsAuth) {
+        mutateState((current) => ({
+          ...current,
+          mcpAuthEntry: entry,
+          mcpAuthNeedsReload: true,
+          mcpAuthModalOpen: true,
+        }));
+      } else {
+        setStateField("mcpStatus", t("mcp.connected"));
+      }
+
+      await refreshMcpServers();
+      finishPerf(options.developerMode(), "mcp.connect", "done", startedAt, {
+        name: entry.name,
+        type: entryType,
+        slug,
+      });
+      return { ok: true };
+    } catch (error) {
+      console.error("[mcp.connect] failed", entry.name, error);
+      const message = error instanceof Error ? error.message : t("mcp.connect_failed");
+      setStateField("mcpStatus", message);
+      finishPerf(options.developerMode(), "mcp.connect", "error", startedAt, {
+        name: entry.name,
+        type: entryType,
+        error: error instanceof Error ? error.message : safeStringify(error),
+      });
+      return { ok: false, error: message };
+    } finally {
+      setStateField("mcpConnectingName", null);
+    }
+  }
+
+  async function waitForManagedMcpAuthorization(
+    jidaiClient: JidaiServerClient,
+    workspaceId: string,
+    name: string,
+    result: { status: "connected" } | { status: "needs_auth"; authorizeUrl: string },
+  ): Promise<boolean> {
+    if (result.status === "connected") return true;
+    await openDesktopUrl(assertDesktopWebUrl(result.authorizeUrl));
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      const connection = await jidaiClient.getManagedMcp(workspaceId, name);
+      if (connection.status === "connected") return true;
+      if (connection.status === "reconnect_required") {
+        throw new Error(connection.lastError || "MCP sign-in needs to be restarted.");
+      }
+    }
+    setStateField("mcpStatus", "MCP sign-in is still pending. Finish it in your browser, then refresh connections.");
+    return false;
+  }
+
+  async function authorizeMcp(entry: McpServerEntry) {
+    if (entry.managedOAuth) {
+      try {
+        const { jidaiClient, jidaiWorkspaceId, canUseJidaiServer } = await resolveWritableJidaiTarget();
+        if (!canUseJidaiServer || !jidaiClient || !jidaiWorkspaceId) {
+          throw new Error("The local Jidai server is required for managed MCP sign-in.");
+        }
+        mutateState((current) => ({ ...current, mcpStatus: null, mcpConnectingName: entry.name }));
+        const result = await jidaiClient.connectManagedMcp(jidaiWorkspaceId, entry.name);
+        const connected = await waitForManagedMcpAuthorization(jidaiClient, jidaiWorkspaceId, entry.name, result);
+        await refreshMcpServers();
+        if (connected) setStateField("mcpStatus", t("mcp.connected"));
+      } catch (error) {
+        setStateField("mcpStatus", error instanceof Error ? error.message : t("mcp.connect_failed"));
+      } finally {
+        setStateField("mcpConnectingName", null);
+      }
+      return;
+    }
+    if (entry.config.type !== "remote" || entry.config.oauth === false) {
+      setStateField("mcpStatus", t("mcp.login_unavailable"));
+      return;
+    }
+
+    const matchingQuickConnect = MCP_QUICK_CONNECT.find((candidate) => {
+      const candidateSlug = candidate.name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+      return candidateSlug === entry.name || candidate.name === entry.name;
+    });
+
+    mutateState((current) => ({
+      ...current,
+      mcpAuthEntry:
+        matchingQuickConnect ? { ...matchingQuickConnect, serverName: entry.name } : {
+          name: entry.name,
+          serverName: entry.name,
+          description: "",
+          type: "remote",
+          url: entry.config.url,
+          oauth: true,
+        },
+      mcpAuthNeedsReload: false,
+      mcpAuthModalOpen: true,
+    }));
+  }
+
+  async function logoutMcpAuth(name: string) {
+    const jidaiSnapshot = getJidaiSnapshot();
+    const serverOnly = !isDesktopRuntime() && jidaiSnapshot.jidaiServerStatus === "connected";
+    const projectDir = options.projectDir().trim();
+
+    const { jidaiClient, jidaiWorkspaceId, hasJidaiTarget, canUseJidaiServer } =
+      await resolveWritableJidaiTarget();
+
+    if (serverOnly && !canUseJidaiServer) {
+      setStateField("mcpStatus", "Jidai server unavailable. MCP auth is read-only.");
+      return;
+    }
+
+    if (hasJidaiTarget && !canUseJidaiServer) {
+      setStateField("mcpStatus", "Jidai server MCP auth is read-only.");
+      return;
+    }
+
+    if (!canUseJidaiServer && !isDesktopRuntime()) {
+      setStateField("mcpStatus", t("mcp.desktop_required"));
+      return;
+    }
+
+    const activeClient = canUseJidaiServer ? options.client() : await ensureActiveClient();
+    if (!activeClient && !canUseJidaiServer) {
+      setStateField("mcpStatus", t("mcp.connect_server_first"));
+      return;
+    }
+
+    const resolvedProjectDir = activeClient ? await resolveProjectDir(activeClient, projectDir) : projectDir;
+    if (!resolvedProjectDir && !canUseJidaiServer) {
+      setStateField("mcpStatus", t("mcp.pick_workspace_first"));
+      return;
+    }
+
+    const safeName = validateMcpServerName(name);
+    setStateField("mcpStatus", null);
+
+    try {
+      const chatClient = options.chatClient?.();
+      const entry = state.mcpServers.find(server => server.name === safeName);
+      if (chatClient && isEngineV2Client(chatClient) && entry && !entry.managedOAuth) {
+        await logoutV2Mcp(chatClient, safeName);
+      } else if (canUseJidaiServer && jidaiClient && jidaiWorkspaceId) {
+        await jidaiClient.logoutMcpAuth(jidaiWorkspaceId, safeName);
+      } else {
+        if (!activeClient || !resolvedProjectDir) {
+          throw new Error(t("mcp.connect_server_first"));
+        }
+        try {
+          await activeClient.mcp.disconnect({ directory: resolvedProjectDir, name: safeName });
+        } catch {
+        }
+        await activeClient.mcp.auth.remove({ directory: resolvedProjectDir, name: safeName });
+      }
+
+      await refreshMcpServers();
+      setStateField("mcpStatus", t("mcp.logout_success").replace("{server}", safeName));
+    } catch (error) {
+      setStateField(
+        "mcpStatus",
+        error instanceof Error ? error.message : t("mcp.logout_failed"),
+      );
+    }
+  }
+
+  async function removeMcp(name: string) {
+    try {
+      setStateField("mcpStatus", null);
+
+      const { jidaiClient, jidaiWorkspaceId, hasJidaiTarget, canUseJidaiServer } =
+        await resolveWritableJidaiTarget();
+
+      if (canUseJidaiServer && jidaiClient && jidaiWorkspaceId) {
+        await jidaiClient.removeMcp(jidaiWorkspaceId, name);
+      } else {
+        if (hasJidaiTarget) {
+          setStateField("mcpStatus", "Jidai server MCP config is read-only.");
+          return;
+        }
+        const projectDir = options.projectDir().trim();
+        if (!projectDir) {
+          setStateField("mcpStatus", t("mcp.pick_workspace_first"));
+          return;
+        }
+        await removeMcpFromConfig(projectDir, name);
+      }
+
+      options.markReloadRequired?.("mcp", { type: "mcp", name, action: "removed" });
+      await refreshMcpServers();
+      if (snapshot.selectedMcp === name) {
+        setStateField("selectedMcp", null);
+      }
+      setStateField("mcpStatus", null);
+    } catch (error) {
+      setStateField(
+        "mcpStatus",
+        error instanceof Error ? error.message : t("mcp.remove_failed"),
+      );
+    }
+  }
+
+  function notifyMcpReloading() {
+    setStateField("mcpStatus", t("mcp.reloading_status"));
+  }
+
+  async function pollMcpServersAfterReload(): Promise<void> {
+    if (disposed) return;
+    notifyMcpReloading();
+    await refreshMcpServers();
+
+    const settled = (statuses: McpStatusMap, servers: McpServerEntry[]) => {
+      const expected = servers.filter((s) => s.config.enabled !== false);
+      if (expected.length === 0) return true;
+      return expected.every((server) => {
+        const status = statuses[server.name]?.status;
+        return status === "connected" || status === "needs_auth" || status === "failed";
+      });
+    };
+
+    const delays = [400, 800, 1500, 2500, 4000];
+    for (const delay of delays) {
+      if (disposed) return;
+      if (settled(snapshot.mcpStatuses, snapshot.mcpServers)) break;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      await refreshMcpServers();
+    }
+
+    if (disposed) return;
+    if (snapshot.mcpStatus === t("mcp.reloading_status")) {
+      setStateField("mcpStatus", null);
+    }
+  }
+
+  async function setMcpEnabled(name: string, enabled: boolean) {
+    try {
+      const { jidaiClient, jidaiWorkspaceId, canUseJidaiServer } =
+        await resolveWritableJidaiTarget();
+
+      if (!canUseJidaiServer || !jidaiClient || !jidaiWorkspaceId) {
+        setStateField("mcpStatus", t("mcp.toggle_requires_server"));
+        return;
+      }
+
+      await jidaiClient.setMcpEnabled(jidaiWorkspaceId, name, enabled);
+      options.markReloadRequired?.("mcp", { type: "mcp", name, action: "updated" });
+      await refreshMcpServers();
+    } catch (error) {
+      setStateField(
+        "mcpStatus",
+        error instanceof Error ? error.message : t("mcp.toggle_failed"),
+      );
+    }
+  }
+
+  function closeMcpAuthModal() {
+    mutateState((current) => ({
+      ...current,
+      mcpAuthModalOpen: false,
+      mcpAuthEntry: null,
+      mcpAuthNeedsReload: false,
+    }));
+  }
+
+  function recordMcpAuthenticated(name: string) {
+    const workspaceContextKey = getWorkspaceContextKey();
+    mcpStatusSynchronizer.recordAuthenticated(workspaceContextKey, name);
+    const normalizedName = normalizeMcpSlug(name);
+    const configuredName = state.mcpServers.find((entry) => (
+      normalizeMcpSlug(entry.id ?? entry.name) === normalizedName
+      || normalizeMcpSlug(entry.name) === normalizedName
+    ))?.name ?? name;
+    mutateState((current) => ({
+      ...current,
+      mcpStatuses: {
+        ...current.mcpStatuses,
+        [configuredName]: { status: "connected" },
+      },
+    }));
+
+    const pollKey = `${workspaceContextKey}\n${normalizedName}`;
+    if (authStatusPolls.has(pollKey)) return;
+    authStatusPolls.add(pollKey);
+    void (async () => {
+      const delays = [0, 250, 500, 1_000, 2_000, 4_000];
+      try {
+        for (const delay of delays) {
+          if (disposed || !mcpStatusSynchronizer.isPending(workspaceContextKey, name)) return;
+          if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+          if (disposed) return;
+          await refreshMcpServers();
+        }
+      } finally {
+        authStatusPolls.delete(pollKey);
+      }
+    })();
+  }
+
+  async function completeMcpAuthModal() {
+    closeMcpAuthModal();
+    await refreshMcpServers();
+  }
+
+  const syncFromOptions = () => {
+    const workspaceContextKey = getWorkspaceContextKey();
+    const projectDir = options.projectDir().trim();
+    const changed =
+      workspaceContextKey !== lastWorkspaceContextKey || projectDir !== lastProjectDir;
+
+    lastWorkspaceContextKey = workspaceContextKey;
+    lastProjectDir = projectDir;
+
+    if (!started || disposed || !changed) {
+      return;
+    }
+
+    if (!isDesktopRuntime() && getJidaiSnapshot().jidaiServerStatus !== "connected") {
+      return;
+    }
+
+    void refreshMcpServers();
+  };
+
+  const start = () => {
+    if (started) return;
+    disposed = false;
+    started = true;
+    syncFromOptions();
+  };
+
+  const dispose = () => {
+    disposed = true;
+    started = false;
+  };
+
+  refreshSnapshot();
+
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+
+  const getSnapshot = () => snapshot;
+
+  return {
+    subscribe,
+    getSnapshot,
+    start,
+    dispose,
+    syncFromOptions,
+    get mcpServers() {
+      return snapshot.mcpServers;
+    },
+    get mcpStatus() {
+      return snapshot.mcpStatus;
+    },
+    get mcpLastUpdatedAt() {
+      return snapshot.mcpLastUpdatedAt;
+    },
+    get mcpStatuses() {
+      return snapshot.mcpStatuses;
+    },
+    get mcpConnectingName() {
+      return snapshot.mcpConnectingName;
+    },
+    get selectedMcp() {
+      return snapshot.selectedMcp;
+    },
+    setSelectedMcp(value: SetStateAction<string | null>) {
+      const resolved = applyStateAction(state.selectedMcp, value);
+      setStateField("selectedMcp", resolved);
+    },
+    quickConnect: MCP_QUICK_CONNECT,
+    readMcpConfigFile,
+    refreshMcpServers,
+    connectMcp,
+    authorizeMcp,
+    logoutMcpAuth,
+    removeMcp,
+    setMcpEnabled,
+    notifyMcpReloading,
+    pollMcpServersAfterReload,
+    get mcpAuthModalOpen() {
+      return snapshot.mcpAuthModalOpen;
+    },
+    get mcpAuthEntry() {
+      return snapshot.mcpAuthEntry;
+    },
+    get mcpAuthNeedsReload() {
+      return snapshot.mcpAuthNeedsReload;
+    },
+    closeMcpAuthModal,
+    recordMcpAuthenticated,
+    completeMcpAuthModal,
+  };
+}
+
+export function useConnectionsStoreSnapshot(store: ConnectionsStore) {
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+}

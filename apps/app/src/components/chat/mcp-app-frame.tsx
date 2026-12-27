@@ -1,0 +1,921 @@
+"use client"
+
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import type { DynamicToolUIPart } from "ai"
+import { AppBridge, PostMessageTransport } from "@modelcontextprotocol/ext-apps/app-bridge"
+import type { McpUiStyles, McpUiStyleVariableKey } from "@modelcontextprotocol/ext-apps"
+import { JSONRPCMessageSchema, type JSONRPCMessage, type CallToolResult } from "@modelcontextprotocol/sdk/types.js"
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js"
+
+import { parseMcpAppResourceUri } from "@jidai/types/mcp-app"
+import { standardMcpToolResult } from "./mcp-connection-action"
+import { openDesktopUrl } from "@/app/lib/desktop"
+import { mcpAppDiscoverySignature, scheduleMcpAppDiscovery } from "@/app/lib/mcp-app-discovery-scheduler"
+import { createMcpAppOpenLoads } from "@/app/lib/mcp-app-open-loads"
+import {
+  JidaiServerError,
+  type JidaiMcpAppLaunchReference,
+  type JidaiMcpAppResource,
+} from "@/app/lib/jidai-server"
+import { useOptionalMessageList } from "./message-list-provider"
+import { createMcpAppActions, type McpAppOrigin } from "./mcp-app-origin"
+import { cn } from "@/lib/utils"
+import { McpAppLoading } from "./mcp-app-loading"
+import { Button } from "@/components/ui/button"
+import { t } from "@/i18n"
+import {
+  formatMcpAppDiagnostic,
+  safeMcpAppDiagnosticMessage,
+  type McpAppDiagnostic,
+  type McpAppDiagnosticStage,
+} from "./mcp-app-diagnostics"
+
+export type ArtifactHostWindow = Window & typeof globalThis & {
+  __jidaiArtifactPostMessage?: (frame: HTMLIFrameElement, message: JSONRPCMessage, origin: string) => void;
+};
+
+function isMcpAppWindowMessage(event: MessageEvent, frame: HTMLIFrameElement, origin: string) {
+  return event.isTrusted && event.source === frame.contentWindow && event.origin === origin;
+}
+
+export class McpAppWindowTransport implements Transport {
+  onclose?: () => void
+  onerror?: (error: Error) => void
+  onmessage?: (message: JSONRPCMessage) => void
+
+  constructor(private host: ArtifactHostWindow, private frame: HTMLIFrameElement, private origin: string) {}
+
+  private receive = (event: MessageEvent) => {
+    if (!isMcpAppWindowMessage(event, this.frame, this.origin) || event.data?.jsonrpc !== "2.0") return
+    const result = JSONRPCMessageSchema.safeParse(event.data)
+    if (result.success) this.onmessage?.(result.data)
+    else this.onerror?.(result.error)
+  }
+
+  async start() {
+    if (!this.host.__jidaiArtifactPostMessage) throw new Error("The artifact window is not ready.")
+    this.host.addEventListener("message", this.receive)
+  }
+
+  async send(message: JSONRPCMessage) {
+    this.host.__jidaiArtifactPostMessage?.(this.frame, message, this.origin === "null" ? "*" : this.origin)
+  }
+
+  async close() {
+    this.host.removeEventListener("message", this.receive)
+    this.onclose?.()
+  }
+}
+
+const MIN_HEIGHT = 1
+const MAX_HEIGHT = 800
+const DEFAULT_HEIGHT = 320
+const SIZE_EVENT_INTERVAL_MS = 100
+const SANDBOX_READY_TIMEOUT_MS = 10_000
+const RESOURCE_ACCEPT_TIMEOUT_MS = 1_000
+const MAX_RESOURCE_SEND_ATTEMPTS = 2
+const INITIALIZE_TIMEOUT_MS = 10_000
+const MAX_CONCURRENT_APP_STARTUPS = 4
+const pendingAppStartups = new Set<() => void>()
+let activeAppStartups = 0
+
+function drainAppStartups() {
+  while (activeAppStartups < MAX_CONCURRENT_APP_STARTUPS) {
+    const start = pendingAppStartups.values().next().value
+    if (!start) return
+    pendingAppStartups.delete(start)
+    start()
+  }
+}
+
+function enqueueAppStartup(start: (release: () => void) => void): () => void {
+  let active = false
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    pendingAppStartups.delete(run)
+    if (active) activeAppStartups -= 1
+    queueMicrotask(drainAppStartups)
+  }
+  const run = () => {
+    active = true
+    activeAppStartups += 1
+    start(release)
+  }
+  pendingAppStartups.add(run)
+  drainAppStartups()
+  return release
+}
+
+const ACTIONABLE_MCP_APP_RESOLUTION_CODES = new Set([
+  "ambiguous_tool",
+  "invalid_resource",
+  "invalid_resource_csp",
+  "invalid_resource_mime",
+  "invalid_resource_uri",
+  "invalid_launch_reference",
+  "mcp_unreachable",
+  "mcp_auth_required",
+  "mcp_access_denied",
+  "resource_read_failed",
+  "resource_too_large",
+  "server_unavailable",
+  "tool_denied",
+  "tool_not_found",
+  "tool_not_visible",
+  "tool_resource_mismatch",
+  "unsupported_resource_permissions",
+])
+
+export type PreservedMcpAppResult = {
+  content: Array<Record<string, unknown>>
+  isError?: boolean
+  structuredContent?: Record<string, unknown>
+  _meta?: Record<string, unknown>
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function sameMcpAppValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((value, index) => sameMcpAppValue(value, right[index]))
+  }
+  if (!isRecord(left) || !isRecord(right)) return false
+  const keys = Object.keys(left)
+  return keys.length === Object.keys(right).length
+    && keys.every(key => Object.hasOwn(right, key) && sameMcpAppValue(left[key], right[key]))
+}
+
+function normalizeMcpAppHeight(height: number, minimum: number): number {
+  return Math.min(MAX_HEIGHT, Math.max(minimum, Math.ceil(Number.isFinite(height) ? height : DEFAULT_HEIGHT)))
+}
+
+function preservedResult(part: DynamicToolUIPart): PreservedMcpAppResult | null {
+  const jidai = isRecord(part.callProviderMetadata?.jidai) ? part.callProviderMetadata.jidai : null
+  const result = jidai && isRecord(jidai.mcpResult)
+    ? jidai.mcpResult
+    : jidai && isRecord(jidai.mcpApp)
+      ? jidai.mcpApp
+      : null
+  if (!result || !Array.isArray(result.content)) return null
+  const content = result.content.filter(isRecord) as Array<Record<string, unknown>>
+  if (content.length !== result.content.length) return null
+  return {
+    content,
+    ...(typeof result.isError === "boolean" ? { isError: result.isError } : {}),
+    ...(isRecord(result.structuredContent) ? { structuredContent: result.structuredContent } : {}),
+    ...(isRecord(result._meta) ? { _meta: result._meta } : {}),
+  }
+}
+
+export function hasPreservedMcpAppResult(part: DynamicToolUIPart): boolean {
+  return preservedResult(part) !== null
+}
+
+export function inlineMcpAppLaunch(part: DynamicToolUIPart) {
+  const result = preservedResult(part)
+  return part.state !== "output-available" || result?.isError ? null : gatewayMcpAppLaunch(result?._meta)
+}
+
+export function gatewayMcpAppLaunch(meta: unknown): JidaiMcpAppLaunchReference | null {
+  if (!isRecord(meta) || !isRecord(meta["jidai/mcpApp"])) return null
+  const launch = meta["jidai/mcpApp"]
+  if ((launch.connectionId !== undefined && typeof launch.connectionId !== "string")
+    || typeof launch.toolName !== "string"
+    || typeof launch.resourceUri !== "string"
+    || !isRecord(launch.arguments)) return null
+  return {
+    ...(typeof launch.connectionId === "string" ? { connectionId: launch.connectionId } : {}),
+    toolName: launch.toolName,
+    resourceUri: launch.resourceUri,
+    arguments: launch.arguments,
+  }
+}
+
+export function buildMcpAppCsp(app: JidaiMcpAppResource): string {
+  const resources = app.csp.resourceDomains.join(" ")
+  const withResources = (source: string) => resources ? `${source} ${resources}` : source
+  const sourceList = (values: string[]) => values.length ? values.join(" ") : "'none'"
+  return [
+    "default-src 'none'",
+    `script-src ${withResources("'unsafe-inline'")}`,
+    `style-src ${withResources("'unsafe-inline'")}`,
+    `img-src ${withResources("data: blob:")}`,
+    `font-src ${withResources("data:")}`,
+    `media-src ${withResources("blob:")}`,
+    `connect-src ${sourceList(app.csp.connectDomains)}`,
+    `frame-src ${sourceList(app.csp.frameDomains)}`,
+    `base-uri ${sourceList(app.csp.baseUriDomains)}`,
+    "object-src 'none'",
+    "form-action 'none'",
+  ].join("; ")
+}
+
+function escapeAttribute(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;")
+}
+
+export function secureMcpAppHtml(app: JidaiMcpAppResource): string {
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${escapeAttribute(buildMcpAppCsp(app))}">`
+  const html = /<html(?:\s[^>]*)?>/i.exec(app.html)
+  if (html?.index !== undefined) {
+    const prefix = app.html.slice(0, html.index).replace(/^\uFEFF/, "")
+    if (!/^\s*(?:<!doctype\s+html\s*>)?\s*$/i.test(prefix)) {
+      throw new Error("The MCP App document contains executable markup before its HTML root.")
+    }
+    const htmlEnd = html.index + html[0].length
+    const head = /<head(?:\s[^>]*)?>/i.exec(app.html)
+    if (head?.index !== undefined) {
+      if (head.index < htmlEnd || app.html.slice(htmlEnd, head.index).trim()) {
+        throw new Error("The MCP App document contains markup before its policy-bearing head.")
+      }
+      const headEnd = head.index + head[0].length
+      return `${app.html.slice(0, headEnd)}${meta}${app.html.slice(headEnd)}`
+    }
+    const body = /<body(?:\s[^>]*)?>/i.exec(app.html)
+    if (body?.index !== undefined && (body.index < htmlEnd || app.html.slice(htmlEnd, body.index).trim())) {
+      throw new Error("The MCP App document contains markup before its policy-bearing head.")
+    }
+    return `${app.html.slice(0, htmlEnd)}<head>${meta}</head>${app.html.slice(htmlEnd)}`
+  }
+  return `<!doctype html><html><head>${meta}</head><body>${app.html}</body></html>`
+}
+
+const HOST_STYLE_SOURCES: Partial<Record<McpUiStyleVariableKey, string>> = {
+  "--color-background-primary": "--dls-surface",
+  "--color-background-secondary": "--dls-surface-muted",
+  "--color-background-tertiary": "--dls-hover",
+  "--color-background-inverse": "--dls-accent",
+  "--color-background-success": "--green-3",
+  "--color-background-warning": "--amber-3",
+  "--color-background-danger": "--red-3",
+  "--color-background-info": "--blue-3",
+  "--color-text-primary": "--dls-text-primary",
+  "--color-text-secondary": "--dls-text-secondary",
+  "--color-text-inverse": "--dls-accent-fg",
+  "--color-text-success": "--green-11",
+  "--color-text-warning": "--amber-11",
+  "--color-text-danger": "--red-11",
+  "--color-text-info": "--blue-11",
+  "--color-border-primary": "--dls-border",
+  "--color-border-secondary": "--dls-border",
+  "--color-border-success": "--green-a6",
+  "--color-border-warning": "--amber-a6",
+  "--color-border-danger": "--red-a6",
+  "--color-border-info": "--blue-a6",
+  "--border-radius-lg": "--dls-radius",
+  "--shadow-sm": "--dls-card-shadow",
+}
+
+function hostStyleVariables(document: Document): McpUiStyles {
+  const computed = document.defaultView?.getComputedStyle(document.documentElement)
+  const entries: Array<[string, string]> = []
+  for (const [target, source] of Object.entries(HOST_STYLE_SOURCES)) {
+    const value = computed?.getPropertyValue(source).trim()
+    if (value) entries.push([target, value])
+  }
+  const bodyFont = document.defaultView?.getComputedStyle(document.body).fontFamily
+  if (bodyFont) entries.push(["--font-sans", bodyFont])
+  return Object.fromEntries(entries) as McpUiStyles
+}
+
+export function isActionableMcpAppResolutionError(cause: unknown): boolean {
+  return cause instanceof JidaiServerError && ACTIONABLE_MCP_APP_RESOLUTION_CODES.has(cause.code)
+}
+
+const CHAT_MCP_APP_UNAVAILABLE_NOTICE = "Interactive view unavailable. The normal tool result is still available."
+
+export function McpAppDiagnosticNotice({ error, notice, onRetry, engine }: { error: McpAppDiagnostic; notice: string; onRetry?: () => void; engine?: "v1" | "v2" }) {
+  const compact = engine === "v2" && (error.causeCode === "server_unavailable" || error.causeCode === "mcp_unreachable")
+  const [detailsCopied, setDetailsCopied] = useState(false)
+  const details = formatMcpAppDiagnostic(error)
+  return (
+    <div className="mt-2 text-xs text-muted-foreground" role="status">
+      {compact ? (
+        <div className="flex items-center gap-2">
+          <p>View unavailable</p>
+          {onRetry ? <Button type="button" variant="link" size="xs" className="px-0" onClick={onRetry}>Retry view</Button> : null}
+        </div>
+      ) : <p>{notice} {error.message}</p>}
+      {!compact && (error.causeCode === "server_unavailable" || error.causeCode === "mcp_unreachable") ? (
+        <p className="mt-1">The connection was not ready. Retry, or check the connection under Settings &gt; Abilities.</p>
+      ) : null}
+      {!compact && onRetry ? (
+        <Button type="button" variant="link" size="xs" className="mt-1 px-0" onClick={onRetry}>{t("common.retry")}</Button>
+      ) : null}
+      <details className="mt-1">
+        <summary className="cursor-pointer select-none">Technical details{compact ? null : ` (${error.code})`}</summary>
+        <p className="mt-1">Copy these details when reporting the rendering problem.</p>
+        <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-2 font-mono text-[11px] text-foreground">{details}</pre>
+        <button
+          type="button"
+          className="mt-1 underline underline-offset-2"
+          onClick={() => {
+            if (!navigator.clipboard) return
+            void navigator.clipboard.writeText(details)
+              .then(() => setDetailsCopied(true))
+              .catch(() => setDetailsCopied(false))
+          }}
+        >
+          {detailsCopied ? "Copied" : "Copy details"}
+        </button>
+      </details>
+    </div>
+  )
+}
+
+export type McpAppSandboxViewProps = {
+  origin: McpAppOrigin
+  app: JidaiMcpAppResource
+  toolName: string
+  inputArguments: Record<string, unknown>
+  result: PreservedMcpAppResult
+  unavailableNotice: string
+  onRequestTeardown?: () => void
+  initialHeight?: number
+  onHeightChange?: (height: number) => void
+  openKey?: string
+}
+
+export function McpAppSandboxView({ origin, app, toolName, inputArguments, result, unavailableNotice, onRequestTeardown, initialHeight, onHeightChange, openKey }: McpAppSandboxViewProps) {
+  const jidaiServerClient = origin.client
+  const workspaceId = origin.workspaceId
+  const readOnly = origin.readOnly
+  const iframeRef = useRef<HTMLIFrameElement>(null)
+  const [height, setHeightState] = useState(() => normalizeMcpAppHeight(initialHeight ?? DEFAULT_HEIGHT, MIN_HEIGHT))
+  const heightRef = useRef(height)
+  const reportedHeightRef = useRef<number | null>(null)
+  const [error, setError] = useState<McpAppDiagnostic | null>(null)
+  const [retryAttempt, setRetryAttempt] = useState(0)
+  const teardownRef = useRef(onRequestTeardown)
+  teardownRef.current = onRequestTeardown
+  const onHeightChangeRef = useRef(onHeightChange)
+  onHeightChangeRef.current = onHeightChange
+  const toolDeliveryRef = useRef({ inputArguments, result })
+  const deliverToolDataRef = useRef<(() => Promise<void>) | null>(null)
+  const setHeight = (next: number) => {
+    if (heightRef.current !== next) {
+      heightRef.current = next
+      setHeightState(next)
+    }
+    if (reportedHeightRef.current !== next && onHeightChangeRef.current) {
+      reportedHeightRef.current = next
+      onHeightChangeRef.current(next)
+    }
+  }
+
+  useLayoutEffect(() => {
+    const next = { inputArguments, result }
+    if (sameMcpAppValue(toolDeliveryRef.current, next)) return
+    toolDeliveryRef.current = next
+    void deliverToolDataRef.current?.()
+  }, [inputArguments, result])
+
+  useLayoutEffect(() => {
+    const iframe = iframeRef.current
+    const hostDocument = iframe?.ownerDocument
+    const hostWindow: ArtifactHostWindow | null | undefined = hostDocument?.defaultView
+    if (!iframe || !iframe.contentWindow || !hostDocument || !hostWindow || !jidaiServerClient || !workspaceId) return
+    let disposed = false
+    const actions = createMcpAppActions(origin, app)
+    const loads = createMcpAppOpenLoads(openKey === undefined ? undefined : JSON.stringify([openKey, retryAttempt]))
+    let lastSizeEventAt = 0
+    const startedAt = performance.now()
+    const checkpoints: string[] = []
+    let sandboxDocument: McpAppDiagnostic["sandboxDocument"]
+    let failed = false
+    let stopSandbox: (() => void) | undefined
+    let stopHostContextSync: (() => void) | undefined
+    let stopWaitingForVisibility: (() => void) | undefined
+    const checkpoint = (name: string) => checkpoints.push(`${name}+${Math.round(performance.now() - startedAt)}ms`)
+    const fail = (
+      code: string,
+      stage: McpAppDiagnosticStage,
+      cause: unknown,
+      fallback: string,
+      sandboxOrigin?: string,
+    ) => {
+      if (disposed || failed) return
+      failed = true
+      actions.dispose()
+      stopSandbox?.()
+      const diagnostic: McpAppDiagnostic = {
+        code,
+        stage,
+        message: safeMcpAppDiagnosticMessage(cause, fallback),
+        toolName,
+        resourceUri: app.resourceUri,
+        ...(sandboxOrigin ? { sandboxOrigin } : {}),
+        elapsedMs: Math.round(performance.now() - startedAt),
+        checkpoints: [...checkpoints],
+        ...(sandboxDocument ? { sandboxDocument } : {}),
+      }
+      console.error(`[Jidai MCP App] ${code}`, diagnostic)
+      setError(diagnostic)
+    }
+    checkpoint("resource-resolved")
+    if (!readOnly && !app.launchId) {
+      fail("MCP_APP_LAUNCH_CONTEXT_MISSING", "resource-resolution", null,
+        "This artifact has no live launch context. Update Jidai and reopen the artifact before using its actions.")
+      return
+    }
+    const sandbox = jidaiServerClient.mcpAppSandbox(app, window.location.origin)
+    if (sandbox.expectedOrigin === window.location.origin) {
+      fail(
+        "MCP_APP_SANDBOX_ORIGIN_INVALID",
+        "sandbox-proxy",
+        null,
+        "The sandbox resolved to the same origin as the Jidai host.",
+        sandbox.expectedOrigin,
+      )
+      return
+    }
+    const currentHostContext = () => ({
+      theme: hostDocument.documentElement.dataset.theme === "dark" || hostDocument.documentElement.classList.contains("dark") ? "dark" as const : "light" as const,
+      displayMode: "inline" as const,
+      availableDisplayModes: ["inline" as const],
+      styles: { variables: hostStyleVariables(hostDocument) },
+      containerDimensions: { maxHeight: MAX_HEIGHT, width: Math.round(iframe.getBoundingClientRect().width) },
+    })
+    const bridge = new AppBridge(
+      null,
+      { name: "Jidai", version: "1.0.0" },
+      readOnly ? {} : { serverTools: {}, openLinks: {} },
+      { hostContext: currentHostContext() },
+    )
+    if (!readOnly) bridge.onopenlink = async ({ url }) => {
+      try {
+        actions.assertActive()
+        await openDesktopUrl(url)
+        return {}
+      } catch (cause) {
+        console.error("[Jidai MCP App] MCP_APP_OPEN_LINK_BLOCKED", {
+          toolName,
+          message: safeMcpAppDiagnosticMessage(cause, "The link could not be opened."),
+        })
+        return { isError: true }
+      }
+    }
+    let resourceDeliveryTimer: number | undefined
+    let initializeTimer: number | undefined
+    let initialized = false
+    let resourceAccepted = false
+    let resourceSendAttempts = 0
+    let sandboxReadyTimer: number | undefined
+    let releaseStartup: (() => void) | undefined
+    let navigationStarted = false
+    let connected = false
+
+    let pendingHeight: number | null = null
+    let sizeSettleTimer: number | undefined
+    const applyHeight = (requestedHeight: number) => {
+      if (sizeSettleTimer !== undefined) window.clearTimeout(sizeSettleTimer)
+      sizeSettleTimer = undefined
+      pendingHeight = null
+      lastSizeEventAt = Date.now()
+      setHeight(normalizeMcpAppHeight(requestedHeight, MIN_HEIGHT))
+    }
+    bridge.onsizechange = ({ height: requestedHeight }) => {
+      if (disposed || failed) return
+      if (!Number.isFinite(requestedHeight) || requestedHeight === undefined || requestedHeight <= 0) return
+      if (!initialized && requestedHeight < heightRef.current) return
+      if (Date.now() - lastSizeEventAt >= SIZE_EVENT_INTERVAL_MS) {
+        applyHeight(requestedHeight)
+        return
+      }
+      pendingHeight = requestedHeight
+      sizeSettleTimer ??= window.setTimeout(() => {
+        sizeSettleTimer = undefined
+        if (pendingHeight !== null && !disposed && !failed) applyHeight(pendingHeight)
+        pendingHeight = null
+      }, SIZE_EVENT_INTERVAL_MS)
+    }
+    bridge.onrequestteardown = () => {
+      if (disposed || failed) return
+      disposed = true
+      stopSandbox?.()
+      teardownRef.current?.()
+    }
+    if (!readOnly) bridge.oncalltool = async ({ name, arguments: args, _meta }) => {
+      const call = { serverName: app.serverName, resourceUri: app.resourceUri, name, args: args ?? {} }
+      try {
+        const userInteraction = _meta?.["jidai/userInteraction"] === true
+        const callNow = async () => standardMcpToolResult(await actions.callTool(name, args, userInteraction))
+        let toolResult: CallToolResult
+        if (userInteraction) {
+          toolResult = await callNow()
+          loads.clicked(call, toolResult)
+        } else {
+          const loaded = await loads.load(call, callNow, async (kept) => {
+            const identity = await actions.checkRead(name, args ?? {})
+            return identity !== null && identity === kept._meta?.["jidai/providerIdentity"]
+          })
+          if (disposed || failed) throw new Error("This artifact view has closed or changed.")
+          toolResult = loaded.result
+        }
+        return toolResult
+      } catch (cause) {
+        loads.failed(call)
+        if (cause instanceof JidaiServerError && ["missing_launch_context", "stale_launch_context", "inactive_session"].includes(cause.code)) {
+          fail("MCP_APP_LAUNCH_CONTEXT_STALE", "resource-resolution", cause, "Reopen the artifact in its original conversation before trying again.")
+        }
+        throw cause
+      }
+    }
+    let delivering = false
+    let delivered: typeof toolDeliveryRef.current | null = null
+    let ready = false
+    const deliverToolData = async () => {
+      if (!initialized || delivering || disposed || failed) return
+      delivering = true
+      try {
+        while (!disposed && !failed) {
+          const next = toolDeliveryRef.current
+          if (!sameMcpAppValue(delivered, next)) {
+            if (delivered !== null) loads.refresh()
+            await bridge.sendToolInput({ arguments: next.inputArguments })
+            if (disposed || failed) return
+            await bridge.sendToolResult({
+              content: next.result.content as CallToolResult["content"],
+              ...(typeof next.result.isError === "boolean" ? { isError: next.result.isError } : {}),
+              ...(next.result.structuredContent ? { structuredContent: next.result.structuredContent } : {}),
+              ...(next.result._meta ? { _meta: next.result._meta } : {}),
+            })
+            if (disposed || failed) return
+            delivered = next
+          }
+          if (next !== toolDeliveryRef.current) continue
+          if (!ready) {
+            performance.measure("jidai.mcp-app.first-paint", { start: startedAt, duration: performance.now() - startedAt })
+            ready = true
+          }
+          if (next === toolDeliveryRef.current) return
+        }
+      } catch (cause) {
+        fail(
+          "MCP_APP_TOOL_RESULT_DELIVERY_FAILED",
+          "tool-result-delivery",
+          cause,
+          "The tool result could not be delivered to the initialized view.",
+          sandbox.expectedOrigin,
+        )
+      } finally {
+        delivering = false
+      }
+    }
+    deliverToolDataRef.current = deliverToolData
+    const syncHostContext = () => {
+      if (!disposed && !failed && initialized) bridge.setHostContext(currentHostContext())
+    }
+    const themeObserver = new hostWindow.MutationObserver(syncHostContext)
+    themeObserver.observe(hostDocument.documentElement, { attributes: true, attributeFilter: ["class", "data-theme", "style"] })
+    const sizeObserver = typeof hostWindow.ResizeObserver === "function" ? new hostWindow.ResizeObserver(syncHostContext) : null
+    sizeObserver?.observe(iframe)
+    stopHostContextSync = () => {
+      themeObserver.disconnect()
+      sizeObserver?.disconnect()
+    }
+    bridge.oninitialized = () => {
+      if (disposed || failed || initialized) return
+      initialized = true
+      syncHostContext()
+      releaseStartup?.()
+      checkpoint("app-initialized")
+      performance.measure("jidai.mcp-app.sandbox-ready", { start: startedAt, duration: performance.now() - startedAt })
+      if (resourceDeliveryTimer !== undefined) window.clearTimeout(resourceDeliveryTimer)
+      if (initializeTimer !== undefined) window.clearTimeout(initializeTimer)
+      void deliverToolData()
+    }
+    const startInitializeTimer = () => {
+      if (initialized || initializeTimer !== undefined) return
+      initializeTimer = window.setTimeout(() => {
+        const message = sandboxDocument
+          ? "The HTML document loaded, but the MCP App did not send ui/notifications/initialized within 10 seconds."
+          : "The sandbox accepted the resource, but the MCP App did not complete initialization within 10 seconds."
+        fail(
+          "MCP_APP_INITIALIZE_TIMEOUT",
+          "app-initialization",
+          null,
+          message,
+          sandbox.expectedOrigin,
+        )
+      }, INITIALIZE_TIMEOUT_MS)
+    }
+    const markResourceAccepted = () => {
+      resourceAccepted = true
+      if (resourceDeliveryTimer !== undefined) window.clearTimeout(resourceDeliveryTimer)
+      startInitializeTimer()
+    }
+    const fromSandbox = (event: MessageEvent) => hostWindow === window
+      ? event.source === iframe.contentWindow && event.origin === sandbox.expectedOrigin
+      : isMcpAppWindowMessage(event, iframe, sandbox.expectedOrigin)
+    const handleSandboxDiagnosticMessage = (event: MessageEvent) => {
+      if (disposed || failed || !navigationStarted
+        || !fromSandbox(event)
+        || !isRecord(event.data)) return
+      if (event.data.method === "ui/notifications/sandbox-resource-loaded") {
+        const params = isRecord(event.data.params) ? event.data.params : {}
+        sandboxDocument = {
+          readyState: typeof params.readyState === "string" ? params.readyState : null,
+          hasHtmlRoot: typeof params.hasHtmlRoot === "boolean" ? params.hasHtmlRoot : null,
+          scriptCount: typeof params.scriptCount === "number" ? params.scriptCount : null,
+        }
+        checkpoint("resource-document-loaded")
+        markResourceAccepted()
+        return
+      }
+      if (event.data.method === "ui/notifications/sandbox-resource-accepted") {
+        checkpoint("resource-accepted")
+        markResourceAccepted()
+        return
+      }
+      if (event.data.method === "ui/notifications/sandbox-diagnostic") {
+        const params = isRecord(event.data.params) ? event.data.params : {}
+        const code = typeof params.code === "string" ? params.code : "MCP_APP_SANDBOX_RESOURCE_FAILED"
+        checkpoint("sandbox-diagnostic")
+        fail(
+          code,
+          code === "MCP_APP_DOCUMENT_RUNTIME_ERROR" ? "app-initialization" : "resource-delivery",
+          typeof params.message === "string" ? params.message : null,
+          "The sandbox could not load the MCP App resource.",
+          sandbox.expectedOrigin,
+        )
+      }
+    }
+    const handleSandboxReady = (event: MessageEvent) => {
+      if (disposed || failed || !navigationStarted
+        || !fromSandbox(event)
+        || !isRecord(event.data)
+        || event.data.method !== "ui/notifications/sandbox-proxy-ready") return
+      hostWindow.removeEventListener("message", handleSandboxReady)
+      checkpoint("sandbox-proxy-ready")
+      if (sandboxReadyTimer !== undefined) window.clearTimeout(sandboxReadyTimer)
+      const sandboxWindow = iframe.contentWindow
+      if (!sandboxWindow) return
+      const transport = hostWindow === window
+        ? new PostMessageTransport(sandboxWindow, sandboxWindow)
+        : new McpAppWindowTransport(hostWindow, iframe, sandbox.expectedOrigin)
+      const deliverResource = async () => {
+        if (disposed || failed) return
+        resourceSendAttempts += 1
+        try {
+          await bridge.sendSandboxResourceReady({
+            html: secureMcpAppHtml(app),
+            csp: app.csp,
+            sandbox: "allow-scripts",
+          })
+          checkpoint(resourceSendAttempts === 1 ? "resource-sent" : `resource-resent-${resourceSendAttempts}`)
+          if (disposed || failed || resourceAccepted || initialized) return
+          resourceDeliveryTimer = window.setTimeout(() => {
+            if (disposed || failed || resourceAccepted || initialized) return
+            if (resourceSendAttempts < MAX_RESOURCE_SEND_ATTEMPTS) {
+              void deliverResource()
+              return
+            }
+            fail(
+              "MCP_APP_RESOURCE_ACCEPT_TIMEOUT",
+              "resource-delivery",
+              null,
+              "The sandbox proxy did not acknowledge the MCP App resource after two delivery attempts.",
+              sandbox.expectedOrigin,
+            )
+          }, RESOURCE_ACCEPT_TIMEOUT_MS)
+        } catch (cause) {
+          fail(
+            "MCP_APP_RESOURCE_DELIVERY_FAILED",
+            "resource-delivery",
+            cause,
+            "The host could not deliver the MCP App HTML to the sandbox.",
+            sandbox.expectedOrigin,
+          )
+        }
+      }
+      void bridge.connect(transport)
+        .then(() => {
+          if (disposed || failed) return bridge.close().catch(() => undefined)
+          connected = true
+          checkpoint("bridge-connected")
+          return deliverResource()
+        })
+        .catch((cause) => {
+          fail(
+            "MCP_APP_RESOURCE_DELIVERY_FAILED",
+            "resource-delivery",
+            cause,
+            "The host could not deliver the MCP App HTML to the sandbox.",
+            sandbox.expectedOrigin,
+          )
+        })
+    }
+    let stopped = false
+    stopSandbox = () => {
+      if (stopped) return
+      stopped = true
+      stopWaitingForVisibility?.()
+      if (deliverToolDataRef.current === deliverToolData) deliverToolDataRef.current = null
+      actions.dispose()
+      releaseStartup?.()
+      hostWindow.removeEventListener("message", handleSandboxDiagnosticMessage)
+      hostWindow.removeEventListener("message", handleSandboxReady)
+      if (sandboxReadyTimer !== undefined) window.clearTimeout(sandboxReadyTimer)
+      if (resourceDeliveryTimer !== undefined) window.clearTimeout(resourceDeliveryTimer)
+      if (initializeTimer !== undefined) window.clearTimeout(initializeTimer)
+      if (sizeSettleTimer !== undefined) window.clearTimeout(sizeSettleTimer)
+      if (connected) {
+        let teardownTimer: number | undefined
+        void Promise.race([
+          bridge.teardownResource({}),
+          new Promise<void>((resolve) => { teardownTimer = window.setTimeout(resolve, 500) }),
+        ]).catch(() => undefined).finally(() => {
+          if (teardownTimer !== undefined) window.clearTimeout(teardownTimer)
+          return bridge.close().catch(() => undefined)
+        })
+      } else {
+        void bridge.close().catch(() => undefined)
+      }
+      if (navigationStarted) iframe.removeAttribute("src")
+    }
+    hostWindow.addEventListener("message", handleSandboxDiagnosticMessage)
+    hostWindow.addEventListener("message", handleSandboxReady)
+    const startWhenVisible = (start: () => void) => {
+      if (typeof hostWindow.IntersectionObserver !== "function") return start()
+      const observer = new hostWindow.IntersectionObserver((entries) => {
+        if (!entries.some(entry => entry.isIntersecting)) return
+        observer.disconnect()
+        stopWaitingForVisibility = undefined
+        start()
+      }, { rootMargin: "200px 0px" })
+      observer.observe(iframe)
+      stopWaitingForVisibility = () => observer.disconnect()
+    }
+    startWhenVisible(() => {
+      checkpoint("sandbox-startup-queued")
+      releaseStartup = enqueueAppStartup((release) => {
+        releaseStartup = release
+        navigationStarted = true
+        checkpoint("sandbox-navigation-started")
+        iframe.setAttribute("sandbox", sandbox.sandbox)
+        iframe.src = sandbox.url
+        sandboxReadyTimer = window.setTimeout(() => {
+          fail(
+            "MCP_APP_SANDBOX_PROXY_TIMEOUT",
+            "sandbox-proxy",
+            null,
+            "The sandbox proxy did not report that it was ready within 10 seconds.",
+            sandbox.expectedOrigin,
+          )
+        }, SANDBOX_READY_TIMEOUT_MS)
+      })
+    })
+
+    return () => {
+      disposed = true
+      stopHostContextSync?.()
+      stopSandbox?.()
+    }
+  }, [app, inputArguments, jidaiServerClient, result, toolName, workspaceId, readOnly, origin, origin.sessionId, origin.engine, retryAttempt, openKey])
+
+  const reload = () => {
+    setError(null)
+    setRetryAttempt((attempt) => attempt + 1)
+  }
+  if (error) return <McpAppDiagnosticNotice error={error} notice={unavailableNotice} onRetry={reload} engine={origin.engine} />
+  return (
+    <>
+      <div
+        className={cn(
+          "mt-3 overflow-hidden rounded-xl bg-background",
+          app.prefersBorder && "border border-border",
+        )}
+        data-mcp-app-resource={app.resourceUri}
+      >
+        <iframe
+          ref={iframeRef}
+          title={`${toolName} interactive view`}
+          sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
+          className="block w-full border-0 bg-transparent"
+          style={{ height: normalizeMcpAppHeight(height, MIN_HEIGHT) }}
+        />
+      </div>
+    </>
+  )
+}
+
+export function McpAppFrame({ part }: { part: DynamicToolUIPart }) {
+  const result = preservedResult(part)
+  const launch = gatewayMcpAppLaunch(result?._meta)
+  if (launch && parseMcpAppResourceUri(launch.resourceUri) && (result?.isError || part.state !== "output-available")) return null
+  return <EmbeddedMcpAppFrame part={part} />
+}
+
+function EmbeddedMcpAppFrame({ part }: { part: DynamicToolUIPart }) {
+  const context = useOptionalMessageList()
+  const nextOrigin = context?.mcpAppOrigin ?? null
+  const { uiStateOwner } = context ?? {}
+  const origin = useMemo(() => nextOrigin, [nextOrigin?.client, nextOrigin?.workspaceId, nextOrigin?.sessionId, nextOrigin?.engine, nextOrigin?.readOnly])
+  const jidaiServerClient = origin?.client
+  const workspaceId = origin?.workspaceId
+  const nextResult = preservedResult(part)
+  const nextResultSignature = mcpAppDiscoverySignature(nextResult)
+  const resultCache = useRef<{ signature: string; value: PreservedMcpAppResult | null }>({
+    signature: nextResultSignature,
+    value: nextResult,
+  })
+  if (resultCache.current.signature !== nextResultSignature) {
+    resultCache.current = { signature: nextResultSignature, value: nextResult }
+  }
+  const result = resultCache.current.value
+  const launch = useMemo(() => gatewayMcpAppLaunch(result?._meta), [result])
+  const scope = uiStateOwner ?? JSON.stringify([origin?.workspaceId, origin?.sessionId])
+  const [app, setApp] = useState<JidaiMcpAppResource | null>(null)
+  const [error, setError] = useState<McpAppDiagnostic | null>(null)
+  const [resolveToken, setResolveToken] = useState(0)
+  const consumedRetryToken = useRef(0)
+  const heightRef = useRef(DEFAULT_HEIGHT)
+  const nextInputArguments = launch?.arguments ?? (isRecord(part.input) ? part.input : {})
+  const nextInputSignature = mcpAppDiscoverySignature(nextInputArguments)
+  const inputCache = useRef({ signature: nextInputSignature, value: nextInputArguments })
+  if (inputCache.current.signature !== nextInputSignature) {
+    inputCache.current = { signature: nextInputSignature, value: nextInputArguments }
+  }
+  const inputArguments = inputCache.current.value
+  const resolution = useMemo(() => ({}), [origin, part.toolName, part.toolCallId, result, inputArguments, resolveToken])
+  const resolvedFor = useRef<object | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    let launchId: string | undefined
+    const release = () => {
+      if (launchId && jidaiServerClient && workspaceId) {
+        void jidaiServerClient.releaseMcpApp(workspaceId, launchId).catch(() => undefined)
+      }
+    }
+    setApp(null)
+    setError(null)
+    if (!result || !jidaiServerClient || !workspaceId || !origin) return () => { cancelled = true }
+    const startedAt = performance.now()
+    const checkpoints = ["resolve-started"]
+    const manual = consumedRetryToken.current !== resolveToken
+    consumedRetryToken.current = resolveToken
+    const cancelDiscovery = scheduleMcpAppDiscovery(origin, part.toolName, launch, manual,
+        (resolved) => {
+          launchId = resolved?.launchId
+          if (cancelled) { release(); return }
+          resolvedFor.current = resolution
+          setApp(resolved)
+        },
+        (cause) => {
+          if (cancelled) return
+          checkpoints.push(`resolve-failed+${Math.round(performance.now() - startedAt)}ms`)
+          if (launch || isActionableMcpAppResolutionError(cause)) {
+            const diagnostic: McpAppDiagnostic = {
+              code: "MCP_APP_RESOURCE_RESOLUTION_FAILED",
+              ...(cause instanceof JidaiServerError ? { causeCode: cause.code } : {}),
+              stage: "resource-resolution",
+              message: safeMcpAppDiagnosticMessage(cause, "The interactive view resource could not be resolved."),
+              toolName: part.toolName,
+              elapsedMs: Math.round(performance.now() - startedAt),
+              checkpoints: [...checkpoints],
+            }
+            console.error(`[Jidai MCP App] ${diagnostic.code}`, diagnostic)
+            setError(diagnostic)
+          }
+        },
+      )
+    return () => {
+      cancelled = true
+      cancelDiscovery()
+      release()
+    }
+  }, [launch, jidaiServerClient, part.toolName, result, workspaceId, origin, resolution])
+
+  if (!result) return null
+  if (!origin) return <p role="status">This artifact is missing its conversation origin. Reopen the conversation to use it.</p>
+  if (error) return <McpAppDiagnosticNotice error={error} notice={CHAT_MCP_APP_UNAVAILABLE_NOTICE} onRetry={() => setResolveToken((token) => token + 1)} engine={origin.engine} />
+  if (!app || resolvedFor.current !== resolution) return launch && resolvedFor.current !== resolution
+    ? <McpAppLoading /> : null
+  if (!app.html.trim()) return null
+  return (
+    <McpAppSandboxView
+      origin={origin}
+      app={app}
+      toolName={part.toolName}
+      inputArguments={inputArguments}
+      result={result}
+      unavailableNotice={CHAT_MCP_APP_UNAVAILABLE_NOTICE}
+      openKey={JSON.stringify([scope, part.toolCallId, resolveToken])}
+      onRequestTeardown={() => {
+        const launchId = app.launchId
+        if (launchId) void origin.client.releaseMcpApp(origin.workspaceId, launchId).catch(() => undefined)
+        setApp(null)
+      }}
+      initialHeight={heightRef.current}
+      onHeightChange={(next) => { heightRef.current = next }}
+    />
+  )
+}

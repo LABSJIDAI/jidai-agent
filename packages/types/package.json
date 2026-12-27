@@ -1,0 +1,330 @@
+{
+  "name": "@jidai/types",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./google-drive-upload": {
+      "types": {
+        "jidai-build": "./dist/types/src/google-drive-upload.d.ts",
+        "default": "./src/google-drive-upload.ts"
+      },
+      "development": "./src/google-drive-upload.ts",
+      "bun": "./src/google-drive-upload.ts",
+      "default": "./dist/google-drive-upload.js"
+    },
+    "./microsoft-drive-transfer": {
+      "types": {
+        "jidai-build": "./dist/types/src/microsoft-drive-transfer.d.ts",
+        "default": "./src/microsoft-drive-transfer.ts"
+      },
+      "development": "./src/microsoft-drive-transfer.ts",
+      "bun": "./src/microsoft-drive-transfer.ts",
+      "default": "./dist/microsoft-drive-transfer.js"
+    },
+    "./cloud-model-fast": {
+      "types": {
+        "jidai-build": "./dist/types/src/cloud-model-fast.d.ts",
+        "default": "./src/cloud-model-fast.ts"
+      },
+      "development": "./src/cloud-model-fast.ts",
+      "bun": "./src/cloud-model-fast.ts",
+      "browser": "./src/cloud-model-fast.ts",
+      "default": "./dist/cloud-model-fast.js"
+    },
+    ".": {
+      "types": {
+        "jidai-build": "./dist/types/src/index.d.ts",
+        "default": "./src/index.ts"
+      },
+      "development": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./agent-context-diagnostics": {
+      "types": {
+        "jidai-build": "./dist/types/src/agent-context-diagnostics.d.ts",
+        "default": "./src/agent-context-diagnostics.ts"
+      },
+      "development": "./src/agent-context-diagnostics.ts",
+      "default": "./src/agent-context-diagnostics.ts"
+    },
+    "./jidai-affordance": {
+      "types": {
+        "jidai-build": "./dist/types/src/jidai-affordance.d.ts",
+        "default": "./src/jidai-affordance.ts"
+      },
+      "development": "./src/jidai-affordance.ts",
+      "default": "./src/jidai-affordance.ts"
+    },
+    "./plugin-agents": {
+      "types": {
+        "jidai-build": "./dist/types/src/plugin-agents.d.ts",
+        "default": "./src/plugin-agents.ts"
+      },
+      "development": "./src/plugin-agents.ts",
+      "default": "./src/plugin-agents.ts"
+    },
+    "./jidai-agent-guidance": {
+      "types": {
+        "jidai-build": "./dist/types/src/jidai-agent-guidance.d.ts",
+        "default": "./src/jidai-agent-guidance.ts"
+      },
+      "development": "./src/jidai-agent-guidance.ts",
+      "default": "./src/jidai-agent-guidance.ts"
+    },
+    "./jidai-context": {
+      "types": {
+        "jidai-build": "./dist/types/src/jidai-context.d.ts",
+        "default": "./src/jidai-context.ts"
+      },
+      "development": "./src/jidai-context.ts",
+      "default": "./src/jidai-context.ts"
+    },
+    "./jidai-provider": {
+      "types": {
+        "jidai-build": "./dist/types/src/jidai-provider.d.ts",
+        "default": "./src/jidai-provider.ts"
+      },
+      "development": "./src/jidai-provider.ts",
+      "default": "./src/jidai-provider.ts"
+    },
+    "./mcp-app-timing": {
+      "types": {
+        "jidai-build": "./dist/types/src/mcp-app-timing.d.ts",
+        "default": "./src/mcp-app-timing.ts"
+      },
+      "development": "./src/mcp-app-timing.ts",
+      "bun": "./src/mcp-app-timing.ts",
+      "browser": "./src/mcp-app-timing.ts",
+      "default": "./dist/mcp-app-timing.js"
+    },
+    "./mcp-app": {
+      "types": {
+        "jidai-build": "./dist/types/src/mcp-app.d.ts",
+        "default": "./src/mcp-app.ts"
+      },
+      "development": "./src/mcp-app.ts",
+      "default": "./src/mcp-app.ts"
+    },
+    "./connection-action-app": {
+      "types": {
+        "jidai-build": "./dist/types/src/connection-action-app.d.ts",
+        "default": "./src/connection-action-app.ts"
+      },
+      "development": "./src/connection-action-app.ts",
+      "bun": "./src/connection-action-app.ts",
+      "browser": "./src/connection-action-app.ts",
+      "default": "./dist/connection-action-app.js"
+    },
+    "./den/agent-permissions": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/agent-permissions.d.ts",
+        "default": "./src/den/agent-permissions.ts"
+      },
+      "development": "./src/den/agent-permissions.ts",
+      "default": "./src/den/agent-permissions.ts"
+    },
+    "./den/private-value-fills": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/private-value-fills.d.ts",
+        "default": "./src/den/private-value-fills.ts"
+      },
+      "development": "./src/den/private-value-fills.ts",
+      "default": "./src/den/private-value-fills.ts"
+    },
+    "./den/desktop-policies": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/desktop-policies.d.ts",
+        "default": "./src/den/desktop-policies.ts"
+      },
+      "development": "./src/den/desktop-policies.ts",
+      "default": "./src/den/desktop-policies.ts"
+    },
+    "./computer-picker": {
+      "types": {
+        "jidai-build": "./dist/types/src/computer-picker.d.ts",
+        "default": "./src/computer-picker.ts"
+      },
+      "development": "./src/computer-picker.ts",
+      "default": "./src/computer-picker.ts"
+    },
+    "./den/computers": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/computers.d.ts",
+        "default": "./src/den/computers.ts"
+      },
+      "development": "./src/den/computers.ts",
+      "default": "./src/den/computers.ts"
+    },
+    "./den/managed-engine-config": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/managed-engine-config.d.ts",
+        "default": "./src/den/managed-engine-config.ts"
+      },
+      "development": "./src/den/managed-engine-config.ts",
+      "default": "./src/den/managed-engine-config.ts"
+    },
+    "./den/remote-devices": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/remote-devices.d.ts",
+        "default": "./src/den/remote-devices.ts"
+      },
+      "development": "./src/den/remote-devices.ts",
+      "default": "./src/den/remote-devices.ts"
+    },
+    "./den/gateway-usage-limits": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/gateway-usage-limits.d.ts",
+        "default": "./src/den/gateway-usage-limits.ts"
+      },
+      "development": "./src/den/gateway-usage-limits.ts",
+      "bun": "./src/den/gateway-usage-limits.ts",
+      "default": "./dist/den/gateway-usage-limits.js"
+    },
+    "./den/media-capabilities": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/media-capabilities.d.ts",
+        "default": "./src/den/media-capabilities.ts"
+      },
+      "development": "./src/den/media-capabilities.ts",
+      "bun": "./src/den/media-capabilities.ts",
+      "browser": "./src/den/media-capabilities.ts",
+      "default": "./dist/den/media-capabilities.js"
+    },
+    "./den/inference": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/inference.d.ts",
+        "default": "./src/den/inference.ts"
+      },
+      "development": "./src/den/inference.ts",
+      "bun": "./src/den/inference.ts",
+      "browser": "./src/den/inference.ts",
+      "default": "./dist/den/inference.js"
+    },
+    "./den/auto-router": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/auto-router.d.ts",
+        "default": "./src/den/auto-router.ts"
+      },
+      "development": "./src/den/auto-router.ts",
+      "bun": "./src/den/auto-router.ts",
+      "browser": "./src/den/auto-router.ts",
+      "default": "./dist/den/auto-router.js"
+    },
+    "./workspace": {
+      "types": {
+        "jidai-build": "./dist/types/src/workspace.d.ts",
+        "default": "./src/workspace.ts"
+      },
+      "development": "./src/workspace.ts",
+      "default": "./src/workspace.ts"
+    },
+    "./desktop-ipc": {
+      "types": {
+        "jidai-build": "./dist/types/src/desktop-ipc.d.ts",
+        "default": "./src/desktop-ipc.ts"
+      },
+      "development": "./src/desktop-ipc.ts",
+      "default": "./src/desktop-ipc.ts"
+    },
+    "./agent-form": {
+      "types": {
+        "jidai-build": "./dist/types/src/agent-form.d.ts",
+        "default": "./src/agent-form.ts"
+      },
+      "development": "./src/agent-form.ts",
+      "bun": "./src/agent-form.ts",
+      "browser": "./src/agent-form.ts",
+      "default": "./dist/agent-form.js"
+    },
+    "./session-link": {
+      "types": {
+        "jidai-build": "./dist/types/src/session-link.d.ts",
+        "default": "./src/session-link.ts"
+      },
+      "development": "./src/session-link.ts",
+      "bun": "./src/session-link.ts",
+      "browser": "./src/session-link.ts",
+      "default": "./dist/session-link.js"
+    },
+    "./engine-config-error": {
+      "types": {
+        "jidai-build": "./dist/types/src/engine-config-error.d.ts",
+        "default": "./src/engine-config-error.ts"
+      },
+      "development": "./src/engine-config-error.ts",
+      "bun": "./src/engine-config-error.ts",
+      "browser": "./src/engine-config-error.ts",
+      "default": "./dist/engine-config-error.js"
+    },
+    "./url": {
+      "types": {
+        "jidai-build": "./dist/types/src/url.d.ts",
+        "default": "./src/url.ts"
+      },
+      "development": "./src/url.ts",
+      "default": "./src/url.ts"
+    },
+    "./den/desktop-policies-runtime": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/desktop-policies.d.ts",
+        "default": "./src/den/desktop-policies.ts"
+      },
+      "development": "./src/den/desktop-policies.ts",
+      "bun": "./src/den/desktop-policies.ts",
+      "default": "./dist/den/desktop-policies.js"
+    },
+    "./den/agent-permissions-runtime": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/agent-permissions.d.ts",
+        "default": "./src/den/agent-permissions.ts"
+      },
+      "development": "./src/den/agent-permissions.ts",
+      "bun": "./src/den/agent-permissions.ts",
+      "default": "./dist/den/agent-permissions.js"
+    },
+    "./den/private-value-layers": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/private-value-layers.d.ts",
+        "default": "./src/den/private-value-layers.ts"
+      },
+      "development": "./src/den/private-value-layers.ts",
+      "bun": "./src/den/private-value-layers.ts",
+      "default": "./dist/den/private-value-layers.js"
+    },
+    "./managed-provider-config": {
+      "types": {
+        "jidai-build": "./dist/types/src/managed-provider-config.d.ts",
+        "default": "./src/managed-provider-config.ts"
+      },
+      "development": "./src/managed-provider-config.ts",
+      "bun": "./src/managed-provider-config.ts",
+      "browser": "./src/managed-provider-config.ts",
+      "default": "./dist/managed-provider-config.js"
+    },
+    "./den/cloud-coding": {
+      "types": {
+        "jidai-build": "./dist/types/src/den/cloud-coding.d.ts",
+        "default": "./src/den/cloud-coding.ts"
+      },
+      "development": "./src/den/cloud-coding.ts",
+      "default": "./src/den/cloud-coding.ts"
+    }
+  },
+  "files": [
+    "src",
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "zod": "^4.6.6"
+  },
+  "devDependencies": {
+    "tsup": "^8.5.0",
+    "typescript": "^5.6.3"
+  }
+}

@@ -1,0 +1,47 @@
+import type { WorkspaceWire } from "@jidai/types/workspace";
+
+export type {
+  AppBuildInfo,
+  BrandIconApplyResult,
+  BrandIconState,
+  CacheResetResult,
+  DesktopBootstrapConfig,
+  DesktopDistributionInfo,
+  DesktopIntegrationIssue,
+  DesktopIntegrationResult,
+  DesktopIntegrationStatus,
+  DesktopCommandArgs,
+  DesktopCommandInvokers,
+  DesktopCommandMap,
+  DesktopCommandName,
+  DesktopCommandResult,
+  DesktopBinaryDownloadResult,
+  DesktopFetchInit,
+  DesktopFetchResult,
+  EngineDoctorResult,
+  EngineInfo,
+  EvalRelaunchResult,
+  ExecResult,
+  LocalSkillCard,
+  LocalSkillContent,
+  NativeContextMenuItem,
+  NativeContextMenuRequest,
+  NukeManifestPreview,
+  NukeOptions,
+  NukeReceipt,
+  NukeReceiptError,
+  EngineCommandDraft,
+  EngineConfigFile,
+  EngineExecutionEnvEntry,
+  EngineExecutionSnapshot,
+  JidaiDockerCleanupResult,
+  JidaiServerInfo,
+  UpdaterEnvironment,
+  WorkspaceCreateInput,
+  WorkspaceExportSummary,
+  WorkspaceList,
+} from "@jidai/types/desktop-ipc";
+
+export type WorkspaceInfo = WorkspaceWire;
+
+export type { BrowserPanelTab } from "@jidai/browser-tabs";

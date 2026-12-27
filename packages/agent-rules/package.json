@@ -1,0 +1,31 @@
+{
+  "name": "@jidai/agent-rules",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Jidai agent rules shared by the Desktop server and the Cloud chat engine: model setup, instructions, engine plugins and approvals. Nothing here may need a computer.",
+  "exports": {
+    "./*": {
+      "types": {
+        "jidai-build": "./dist/types/src/*.d.ts",
+        "default": "./src/*.ts"
+      },
+      "development": "./src/*.ts",
+      "default": "./src/*.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node --conditions=development --import tsx --test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@jidai/types": "workspace:*",
+    "zod": "^4.6.6"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.30",
+    "tsx": "^4.23.1",
+    "typescript": "^5.6.3"
+  }
+}

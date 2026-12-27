@@ -1,0 +1,22 @@
+.DS_Store
+*.log
+.env
+.env.*
+!.env.example
+/build/
+# Tools and notes that aren't part of it
+/archive/
+app/local.env
+node_modules/
+dist/
+out/
+tmp/
+*.tsbuildinfo
+*.bun-build
+# What is put together for the app
+apps/desktop/dist-electron*/
+apps/desktop/electron/generated/
+apps/desktop/.electron-runtime/
+apps/desktop/resources/sidecars/
+apps/desktop/server/
+apps/server/cli
